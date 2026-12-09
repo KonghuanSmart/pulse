@@ -1,0 +1,342 @@
+// Package luaexec 在面板进程内执行 .lua 任务。
+//
+// 每个任务持有常驻的 *lua.LState：首次触发时创建并编译脚本，之后每次触发直接调用
+// 已编译的函数；同一任务串行执行；脚本文件内容变化（或状态被 panic 破坏）时重建状态。
+// 取消与超时依赖 L.SetContext(ctx)，面板不强行杀 goroutine。
+package luaexec
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	lua "github.com/yuin/gopher-lua"
+
+	"pulse/internal/clock"
+)
+
+// 运行状态，取值与 runner 的运行记录一致。
+const (
+	StatusOK      = "ok"
+	StatusFailed  = "failed"
+	StatusTimeout = "timeout"
+)
+
+// Request 是一次 Lua 任务的运行输入。
+type Request struct {
+	// TaskID 是注册表里的任务 ID，用于隔离 cookie jar 与持久化 KV。
+	TaskID string
+	// ScriptPath 是 .lua 任务文件路径。
+	ScriptPath string
+	// RunID 与 TargetMs 暴露为 pulse.run_id / pulse.target_ms。
+	RunID    string
+	TargetMs int64
+	// Params 是用户参数，暴露为 pulse.args。
+	Params map[string]string
+	// OnLine 接收每一行日志，stream 取 "out" 或 "err"。
+	OnLine func(stream, line string)
+}
+
+// Result 是一次 Lua 运行的观测结果，字段口径与 runner.RunRecord 对齐。
+type Result struct {
+	Status string
+	Code   int
+	Error  string
+	// StartupMs 是从开始执行到首行日志的耗时，毫秒。
+	StartupMs float64
+	// FinishedMs 是运行结束的 UTC 毫秒。
+	FinishedMs int64
+}
+
+// Manager 管理所有 Lua 任务的常驻状态。
+type Manager struct {
+	dataDir string
+
+	mu       sync.Mutex
+	clk      *clock.Clock
+	runtimes map[string]*taskRuntime
+}
+
+// NewManager 创建运行时管理器。dataDir 是面板数据目录，KV 存在其下的 lua-store/。
+// clk 为 nil 时使用未校准的本地时钟，面板完成 NTP 校准后可用 SetClock 替换。
+func NewManager(dataDir string, clk *clock.Clock) *Manager {
+	if clk == nil {
+		clk = clock.New()
+	}
+	return &Manager{dataDir: dataDir, clk: clk, runtimes: make(map[string]*taskRuntime)}
+}
+
+// SetClock 替换运行时使用的时钟。应在开始调度之前调用。
+func (m *Manager) SetClock(clk *clock.Clock) {
+	if clk == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.clk = clk
+}
+
+func (m *Manager) clock() *clock.Clock {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clk
+}
+
+// Run 跑一次 Lua 任务。任务自身的错误（Lua 报错、超时、脚本读不到）体现在 Result 里，
+// 不返回 error，调用方据此写运行记录。
+func (m *Manager) Run(ctx context.Context, req Request) Result {
+	if req.TaskID == "" || req.ScriptPath == "" {
+		return Result{Status: StatusFailed, Code: -1, Error: "Lua 运行缺少 task_id 或脚本路径", FinishedMs: nowMs()}
+	}
+	return m.runtime(req.TaskID).run(ctx, req)
+}
+
+// runtime 返回任务的常驻运行时，不存在则创建。这里不碰 taskRuntime 的锁。
+func (m *Manager) runtime(taskID string) *taskRuntime {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rt, ok := m.runtimes[taskID]
+	if !ok {
+		rt = &taskRuntime{mgr: m, taskID: taskID}
+		m.runtimes[taskID] = rt
+	}
+	return rt
+}
+
+// taskRuntime 是一个任务的全部常驻状态。
+type taskRuntime struct {
+	mgr    *Manager
+	taskID string
+
+	mu      sync.Mutex
+	path    string
+	l       *lua.LState
+	pulse   *lua.LTable
+	fn      *lua.LFunction
+	src     [sha256.Size]byte
+	broken  bool
+	client  *http.Client
+	store   *kvStore
+	current *runContext
+}
+
+// runContext 是单次运行期间可变的上下文，只在串行执行期间有效。
+type runContext struct {
+	runID    string
+	targetMs int64
+	params   map[string]string
+	onLine   func(stream, line string)
+	started  time.Time
+
+	firstMs    float64
+	firstTaken bool
+}
+
+func (rc *runContext) emit(stream, line string) {
+	if !rc.firstTaken {
+		rc.firstTaken = true
+		rc.firstMs = float64(time.Since(rc.started)) / float64(time.Millisecond)
+	}
+	if rc.onLine != nil {
+		rc.onLine(stream, line)
+	}
+}
+
+func (rc *runContext) firstLineMs() float64 {
+	if !rc.firstTaken {
+		return 0
+	}
+	return rc.firstMs
+}
+
+func (rt *taskRuntime) run(ctx context.Context, req Request) (res Result) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	rc := &runContext{
+		runID:    req.RunID,
+		targetMs: req.TargetMs,
+		params:   req.Params,
+		onLine:   req.OnLine,
+		started:  time.Now(),
+	}
+	rt.current = rc
+	res = Result{Status: StatusOK}
+	defer func() {
+		rt.current = nil
+		res.FinishedMs = nowMs()
+		res.StartupMs = rc.firstLineMs()
+	}()
+
+	if err := rt.load(req.ScriptPath, rc); err != nil {
+		res.Status = StatusFailed
+		res.Code = -1
+		res.Error = err.Error()
+		return res
+	}
+
+	if err := ctx.Err(); err != nil {
+		res.Status = statusForContext(err)
+		res.Code = -1
+		res.Error = err.Error()
+		return res
+	}
+
+	// 运行期间把 ctx 交给 LState，脚本的死循环与阻塞调用都能被取消。
+	previous := rt.l.Context()
+	rt.l.SetContext(ctx)
+	defer func() {
+		if previous != nil {
+			rt.l.SetContext(previous)
+			return
+		}
+		rt.l.RemoveContext()
+	}()
+
+	err, panicked := rt.callScript()
+	if err == nil {
+		return res
+	}
+
+	res.Status = StatusFailed
+	res.Code = -1
+	res.Error = err.Error()
+	if panicked {
+		// panic 可能留下不一致的栈，下一轮重建状态。
+		rt.broken = true
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		res.Status = statusForContext(ctxErr)
+		res.Error = ctxErr.Error()
+	}
+	return res
+}
+
+// load 保证状态与脚本文件同步：路径或内容变化时重建 LState，然后写入本次运行的上下文。
+func (rt *taskRuntime) load(path string, rc *runContext) error {
+	if path != rt.path {
+		rt.path = path
+		rt.resetState()
+	}
+
+	source, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("读取 Lua 任务 %s 失败: %w", path, err)
+	}
+	sum := sha256.Sum256(source)
+	if rt.l == nil || rt.broken || sum != rt.src {
+		rt.resetState()
+		if err := rt.buildState(source); err != nil {
+			return err
+		}
+		rt.src = sum
+	}
+
+	rt.bindRun(rc)
+	return nil
+}
+
+func (rt *taskRuntime) buildState(source []byte) error {
+	state := lua.NewState()
+	rt.l = state
+	rt.pulse = state.NewTable()
+	state.SetGlobal("pulse", rt.pulse)
+	rt.installPulse()
+
+	fn, err := state.Load(bytes.NewReader(source), rt.path)
+	if err != nil {
+		rt.resetState()
+		return fmt.Errorf("编译 Lua 任务 %s 失败: %s", rt.path, errText(err))
+	}
+	rt.fn = fn
+	return nil
+}
+
+func (rt *taskRuntime) resetState() {
+	if rt.l != nil {
+		rt.l.Close()
+	}
+	rt.l = nil
+	rt.pulse = nil
+	rt.fn = nil
+	rt.broken = false
+}
+
+// bindRun 把本次运行的上下文写进 pulse 表。
+func (rt *taskRuntime) bindRun(rc *runContext) {
+	rt.pulse.RawSetString("run_id", lua.LString(rc.runID))
+	rt.pulse.RawSetString("target_ms", lua.LNumber(rc.targetMs))
+	args := rt.l.NewTable()
+	for key, value := range rc.params {
+		args.RawSetString(key, lua.LString(value))
+	}
+	rt.pulse.RawSetString("args", args)
+}
+
+// callScript 执行脚本 chunk。Lua 报错与 Go 侧 panic 都转成 error，不带崩面板。
+func (rt *taskRuntime) callScript() (err error, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicked = true
+			err = fmt.Errorf("脚本运行期 panic: %v", r)
+		}
+	}()
+	if rt.fn == nil {
+		return fmt.Errorf("Lua 任务 %s 尚未编译", rt.path), false
+	}
+	if callErr := rt.l.CallByParam(lua.P{Fn: rt.fn, NRet: 0, Protect: true}); callErr != nil {
+		return fmt.Errorf("%s", errText(callErr)), false
+	}
+	return nil, false
+}
+
+// emit 输出一行日志，交给本次运行的回调。
+func (rt *taskRuntime) emit(stream, line string) {
+	if rt.current == nil {
+		return
+	}
+	rt.current.emit(stream, line)
+}
+
+func statusForContext(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return StatusTimeout
+	}
+	return StatusFailed
+}
+
+// errText 把 Lua 侧的错误对象转成文本，兼容 error("...") 与 error(table) 两种用法。
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var apiErr *lua.ApiError
+	if errors.As(err, &apiErr) {
+		switch obj := apiErr.Object.(type) {
+		case lua.LString:
+			return string(obj)
+		case nil:
+		default:
+			if obj != nil && obj != lua.LNil {
+				return obj.String()
+			}
+		}
+	}
+	return err.Error()
+}
+
+// stateContext 返回 LState 当前绑定的 ctx，未绑定时退回 background。
+func stateContext(l *lua.LState) context.Context {
+	if ctx := l.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func nowMs() int64 { return time.Now().UTC().UnixMilli() }

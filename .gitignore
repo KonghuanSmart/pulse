@@ -1,0 +1,7 @@
+/build/
+/dist/
+/node_modules/
+/.mygo/
+/.local/
+/tasks/*.exe
+mygo_windows_*.syso

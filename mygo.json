@@ -1,0 +1,11 @@
+{
+  "name": "pulse",
+  "identifier": "com.example.pulse",
+  "version": "0.1.0",
+  "out": "build",
+  "bindings": "src/mygo.ts",
+  "devUrl": "http://localhost:5273",
+  "devCommand": "npm run dev:web",
+  "buildCommand": "npm run build:web",
+  "frontendDist": "dist"
+}
