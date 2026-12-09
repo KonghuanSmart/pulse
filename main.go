@@ -18,7 +18,24 @@ import (
 // shutdownGrace 是退出时等待 serve 子进程的总预算。
 const shutdownGrace = 10 * time.Second
 
+var mainWindow *mygo.Window
+
 func main() {
+	if !mygo.App.RequestSingleInstanceLock() {
+		return
+	}
+
+	mygo.App.OnSecondInstance(func([]string, string) {
+		if mainWindow == nil {
+			return
+		}
+		if mainWindow.IsMinimized() {
+			mainWindow.Restore()
+		}
+		mainWindow.Show()
+		mainWindow.Focus()
+	})
+
 	store, err := task.Open("")
 	if err != nil {
 		log.Fatal(err)
@@ -75,7 +92,7 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
+		mainWindow = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "pulse",
 			Width:     1280,
 			Height:    800,
