@@ -39,6 +39,12 @@ func (rt *taskRuntime) installPulse() {
 	jsonTable.RawSetString("decode", l.NewFunction(rt.luaJSONDecode))
 	pulse.RawSetString("json", jsonTable)
 
+	regexTable := l.NewTable()
+	regexTable.RawSetString("find", l.NewFunction(luaRegexFind))
+	regexTable.RawSetString("match", l.NewFunction(luaRegexMatch))
+	regexTable.RawSetString("replace", l.NewFunction(luaRegexReplace))
+	pulse.RawSetString("regex", regexTable)
+
 	encodeTable := l.NewTable()
 	encodeTable.RawSetString("base64_enc", l.NewFunction(luaBase64Enc))
 	encodeTable.RawSetString("base64_dec", l.NewFunction(luaBase64Dec))
@@ -46,6 +52,7 @@ func (rt *taskRuntime) installPulse() {
 	encodeTable.RawSetString("hex_dec", l.NewFunction(luaHexDec))
 	encodeTable.RawSetString("url_encode", l.NewFunction(luaURLEnc))
 	encodeTable.RawSetString("url_decode", l.NewFunction(luaURLDec))
+	encodeTable.RawSetString("iconv", l.NewFunction(luaIconv))
 	pulse.RawSetString("encode", encodeTable)
 
 	cryptoTable := l.NewTable()

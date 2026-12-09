@@ -243,7 +243,8 @@ func (rt *taskRuntime) load(path string, rc *runContext) error {
 }
 
 func (rt *taskRuntime) buildState(source []byte) error {
-	state := lua.NewState()
+	state := lua.NewState(lua.Options{SkipOpenLibs: true})
+	openSandboxLibs(state)
 	rt.l = state
 	rt.pulse = state.NewTable()
 	state.SetGlobal("pulse", rt.pulse)

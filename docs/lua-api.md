@@ -142,8 +142,41 @@ end
 | `pulse.encode.base64_enc(s)` / `base64_dec(s)` | 标准 base64 |
 | `pulse.encode.hex_enc(s)` / `hex_dec(s)` | 十六进制 |
 | `pulse.encode.url_encode(s)` / `url_decode(s)` | URL query 转义 / 还原 |
+| `pulse.encode.iconv(s, from, to)` | 字符集转换，返回转换后的字符串 |
 
-### 3.5 摘要与加密
+`pulse.encode.iconv` 支持的编码名（大小写不敏感）：`utf-8`、`gbk`、`gb18030`、`big5`。
+`from` 与 `to` 相同时原样返回。编码名不认识时 `error()`，错误信息里列出支持的编码；目标编码无法表示某个字符时也 `error()`。
+非法源字节不会报错：会被替换成 U+FFFD（一个不可见的占位字符）并继续转换。抓 GBK 网页时个别坏字节不该让整个任务失败，所以这里不报错；如果替换字符会干扰后续处理，请在上游修正源数据。
+
+```lua
+local gbk = pulse.encode.iconv("中文", "utf-8", "gbk")
+pulse.info(pulse.encode.iconv(gbk, "GBK", "UTF-8") == "中文")
+```
+
+### 3.5 正则
+
+底层是 Go 的 `regexp`（RE2 语法）：没有反向引用，也没有 lookahead / lookbehind。
+
+| 签名 | 说明 |
+|---|---|
+| `pulse.regex.find(s, pat)` | 返回所有非重叠匹配的整串组成的数组（不含捕获组）；无匹配返回空表 |
+| `pulse.regex.match(s, pat)` | 返回 `{ 整体, 捕获1, 捕获2, ... }`，只取第一个匹配；无匹配返回 `nil` |
+| `pulse.regex.replace(s, pat, repl)` | 全局替换，`repl` 里用 `$1`、`$2` 引用捕获组、`$$` 表示字面 `$`，返回新字符串 |
+
+- `s` 与 `pat` 必须是字符串，否则走 Lua 的类型错误。
+- `pat` 编译失败时 `error()`，错误信息里带上报错的正则本身。
+- `match` 没有可选捕获组参与匹配时，对应位置是空串。
+
+```lua
+local nums = pulse.regex.find("a1 b22 c333", "[0-9]+")
+local m = pulse.regex.match("2026-01-02", "(%d+)-(%d+)-(%d+)")
+if m then
+	pulse.info(m[1], m[2], m[3], m[4])
+end
+pulse.info(pulse.regex.replace("a1 b22", "([a-z])([0-9]+)", "$2$1"))
+```
+
+### 3.6 摘要与加密
 
 | 签名 | 说明 |
 |---|---|
@@ -154,14 +187,14 @@ end
 
 `key_hex` 必须是 16、24 或 32 字节的十六进制（AES-128/192/256），`iv_hex` 必须是 16 字节的十六进制。
 
-### 3.6 随机
+### 3.7 随机
 
 | 签名 | 说明 |
 |---|---|
 | `pulse.random.bytes(n)` | `n` 字节密码学随机数，返回十六进制字符串 |
 | `pulse.random.int(n)` | `[0, n)` 内的随机整数 |
 
-### 3.7 时间
+### 3.8 时间
 
 | 签名 | 说明 |
 |---|---|
@@ -170,7 +203,7 @@ end
 
 布局串示例：`"2006-01-02 15:04:05"`、`"2006-01-02T15:04:05Z07:00"`、`"15:04:05.000"`。
 
-### 3.8 持久化 KV
+### 3.9 持久化 KV
 
 每个任务一份独立的 JSON 文件（数据目录下 `lua-store/<task-id>.json`），`set` / `del` 立即落盘，面板重启后仍可读。
 
@@ -180,7 +213,7 @@ end
 | `pulse.store.set(key, value)` | 写入字符串（数字会转成字符串）并落盘 |
 | `pulse.store.del(key)` | 删除键并落盘 |
 
-### 3.9 文件
+### 3.10 文件
 
 相对路径以脚本所在目录为基准，绝对路径原样使用。
 
@@ -191,7 +224,7 @@ end
 | `pulse.fs.exists(path)` | 文件存在且不是目录时返回 `true` |
 | `pulse.fs.remove(path)` | 删除文件；本来不存在视为成功 |
 
-### 3.10 外部命令
+### 3.11 外部命令
 
 | 签名 | 说明 |
 |---|---|
@@ -201,7 +234,35 @@ end
 - `timeout_sec` 大于 0 时超时强杀进程，返回 `code = -1`、`timed_out = true`；不写则只受任务超时约束。
 - 命令启动失败（如程序不存在）同样返回 `code = -1`，原因写在 `stderr` 里。
 
-## 4. 可运行片段
+## 4. 标准库可用范围
+
+Lua 状态以 `lua.NewState(lua.Options{SkipOpenLibs: true})` 创建，标准库按白名单加载：
+目标是防止脚本作者写错（误删文件、误执行命令、误读任意路径），不是隔离恶意代码。
+
+| 库 | 处理 | 原因 |
+|---|---|---|
+| `string` / `table` / `math` | 全保留 | 纯计算，没有副作用 |
+| `coroutine` | 保留 | 只影响脚本自身的调度 |
+| base | 保留，`dofile` / `loadfile` / `require` / `module` 置空 | 前两个能读任意文件并执行；`require` 能取到未加载库的表（如 `require("os")`），`module` 依赖未加载的 `package` |
+| `os` | 只保留 `time` / `date` / `difftime` / `clock` | `execute`、`exit`、`remove`、`rename`、`setenv`、`getenv`、`setlocale`、`tmpname` 置空：执行命令、退出进程、操作文件、环境变量与国际化设置都不该由标准库代劳 |
+| `io` | 不加载 | 文件访问统一走 `pulse.fs` |
+| `debug` | 不加载 | 调试内省不属于任务脚本的需求 |
+| `channel` | 不加载 | gopher-lua 特有的 channel / goroutine 接口 |
+| `package` | 不加载 | 这一轮不做模块化，脚本就是单文件 |
+
+`os` 与 base 是「先整体加载、再把指定函数置空」，所以 `os.date` 的格式化和 `os.time` 的本地时区处理仍是 gopher-lua 的内置实现。被置空的函数在脚本里就是 `nil`，调用会得到 `attempt to call a nil value`。
+
+### 4.1 从标准库迁移
+
+| 原来写法 | 改成 |
+|---|---|
+| `io.write(...)` | `pulse.info(...)`；写进任务运行日志，不是 stdout |
+| `os.time()` | `pulse.now_ms()`；`os.time()` 返回秒、`pulse.now_ms()` 返回毫秒，需要乘 1000 |
+| `os.date(fmt, ts)` | `pulse.time.format(ms, layout)`；`ts` 是秒、`ms` 是毫秒（`os.time()` 的结果要先乘 1000）；`layout` 是 Go 布局串，不是 `strftime` 格式 |
+| `os.remove(path)` | `pulse.fs.remove(path)`；相对路径基准是脚本所在目录（不是进程工作目录），无返回值，失败时 `error()` |
+| `os.execute(cmd)` | `pulse.exec.run(cmd, args, timeout_sec)`；参数是程序名 + 参数数组，不是 shell 字符串、不走 shell；返回 table |
+
+## 5. 可运行片段
 
 ### 片段 1：HTTP 请求 + JSON 解析 + 持久化
 
@@ -279,9 +340,9 @@ if result.timed_out then
 end
 ```
 
-## 5. 限制与注意事项
+## 6. 限制与注意事项
 
-- 能力全开：Lua 任务可以读写任意文件、执行任意命令，面板不做权限隔离——它本来就是本机单用户工具，能起 exe 就能起命令。只运行你信任的脚本。
+- 标准库是白名单：只剩时间查询与纯计算（`string` / `table` / `math` / `coroutine`，加 `os.date` / `os.time` / `os.difftime` / `os.clock`）；base 保留的是纯计算与错误处理函数（`print`、`tostring`、`tonumber`、`type`、`select`、`pcall`、`xpcall`、`load`、`loadstring`、`setmetatable` 等），`require` / `module` / `dofile` / `loadfile` 已置空；`io`、`debug`、`channel`、`package` 不加载。文件一律走 `pulse.fs`，命令一律走 `pulse.exec.run`。这层约束的目的是拦住误写，不是权限边界：`pulse.fs` 与 `pulse.exec.run` 本身仍可读写任意路径、执行任意命令。只运行你信任的脚本。
 - 定位是单机自用：一个脚本跑太久会占住该任务的串行通道，请用 `@timeout` 兜底。
 - 全局状态会被下一次运行继承；脚本作者要自己约定「不用全局状态做业务判断」。
 - 常驻状态被 panic 破坏时，下一次触发会自动重建（重新编译脚本）。

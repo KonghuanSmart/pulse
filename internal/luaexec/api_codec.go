@@ -13,13 +13,18 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
 )
 
 // luaJSONEncode 实现 pulse.json.encode(v [, pretty])。
@@ -186,6 +191,68 @@ func luaURLDec(l *lua.LState) int {
 		return 0
 	}
 	l.Push(lua.LString(decoded))
+	return 1
+}
+
+// charsetUTF8 是转换的中间态编码名，不需要 charset 表里的解码器/编码器。
+const charsetUTF8 = "utf-8"
+
+// charsets 是 pulse.encode.iconv 支持的字符集，utf-8 映射为 nil 表示原样传递。
+var charsets = map[string]encoding.Encoding{
+	charsetUTF8: nil,
+	"gbk":       simplifiedchinese.GBK,
+	"gb18030":   simplifiedchinese.GB18030,
+	"big5":      traditionalchinese.Big5,
+}
+
+// charsetFor 按名字查字符集，编码名大小写不敏感；未知编码报错时列出支持的名字。
+func charsetFor(name string) (encoding.Encoding, error) {
+	charset, ok := charsets[name]
+	if !ok {
+		return nil, fmt.Errorf("不支持的编码 %q，可用: %s", name, strings.Join(slices.Sorted(maps.Keys(charsets)), "、"))
+	}
+	return charset, nil
+}
+
+// luaIconv 实现 pulse.encode.iconv(s, from, to)，两端相同时原样返回。
+func luaIconv(l *lua.LState) int {
+	text := l.CheckString(1)
+	from := strings.ToLower(l.CheckString(2))
+	to := strings.ToLower(l.CheckString(3))
+
+	source, err := charsetFor(from)
+	if err != nil {
+		l.RaiseError("%s", err)
+		return 0
+	}
+	target, err := charsetFor(to)
+	if err != nil {
+		l.RaiseError("%s", err)
+		return 0
+	}
+	if from == to {
+		l.Push(lua.LString(text))
+		return 1
+	}
+
+	raw := []byte(text)
+	if source != nil {
+		decoded, err := source.NewDecoder().Bytes(raw)
+		if err != nil {
+			l.RaiseError("按 %s 解码失败: %s", from, err)
+			return 0
+		}
+		raw = decoded
+	}
+	if target != nil {
+		encoded, err := target.NewEncoder().Bytes(raw)
+		if err != nil {
+			l.RaiseError("按 %s 编码失败: %s", to, err)
+			return 0
+		}
+		raw = encoded
+	}
+	l.Push(lua.LString(string(raw)))
 	return 1
 }
 
