@@ -13,12 +13,16 @@ import type {
 } from "./mygo";
 import { events, Pulse } from "./mygo";
 import { SHELL_HTML } from "./shell";
-import { $, badgeHTML, fmtCountdown, fmtSkew, signed } from "./ui";
+import { $, badgeHTML, escapeHTML, fmtCountdown, signed } from "./ui";
 
 type PageId = "tasks" | "logs" | "clock" | "settings";
+type TaskViewMode = "matrix" | "streamline";
+type DetailTab = "overview" | "schedule" | "params";
 
 interface AppState {
   page: PageId;
+  viewMode: TaskViewMode;
+  detailTab: DetailTab;
   search: string;
   kind: string;
   status: string;
@@ -41,6 +45,8 @@ interface AppState {
 
 const state: AppState = {
   page: "tasks",
+  viewMode: "matrix",
+  detailTab: "overview",
   search: "",
   kind: "all",
   status: "all",
@@ -83,7 +89,6 @@ const TRIGGER_RUN_LIMIT = 50;
 
 let settingsView: SettingsView | null = null;
 let settingsDraft: SettingsInput = { scanDir: "", retentionDays: 0, calibrateMinutes: 0, servers: [] };
-let settingsConflict = false;
 let pendingConfirm: ConfirmSpec | null = null;
 let lastChartWidth = 0;
 let taskList: TaskList = { tasks: [], runningCount: 0, syncing: false };
@@ -92,6 +97,15 @@ let clockData: ClockState | null = null;
 let triggerRuns: RunRow[] = [];
 let logRuns: RunRow[] = [];
 let logOutput: RunOutput | null = null;
+
+interface TaskNodeEntry {
+  node: HTMLElement;
+  sig: string;
+}
+
+const matrixNodes = new Map<string, TaskNodeEntry>();
+const streamlineNodes = new Map<string, TaskNodeEntry>();
+const pendingToggles = new Map<string, boolean>();
 
 function detailParam(index: number): ParamRow | undefined {
   return state.detailTask?.params[index];
@@ -116,6 +130,10 @@ async function refreshTasks(): Promise<void> {
   const next = await Pulse.listTasks();
   if (call !== listSeq) return;
   taskList = next;
+  pendingToggles.forEach((want, id) => {
+    const t = taskList.tasks.find((x) => x.id === id);
+    if (!t || t.enabled === want) pendingToggles.delete(id);
+  });
   renderTasks();
 }
 
@@ -161,11 +179,9 @@ function remainingSec(t: TaskRow): number {
   return Math.max(0, Math.round((t.nextAtMs - Date.now()) / 1000));
 }
 
-function renderTasks(): void {
-  updateRunningBadge();
-  $("task-syncing").style.display = taskList.syncing ? "" : "none";
+function filterTasks(): TaskRow[] {
   const q = state.search.trim().toLowerCase();
-  const rows = taskList.tasks.filter((t) => {
+  return taskList.tasks.filter((t) => {
     if (state.kind !== "all" && t.kind !== state.kind) return false;
     if (state.status === "enabled" && !t.enabled) return false;
     if (state.status === "disabled" && t.enabled) return false;
@@ -174,36 +190,306 @@ function renderTasks(): void {
     if (q && !t.name.toLowerCase().includes(q) && !t.path.toLowerCase().includes(q)) return false;
     return true;
   });
+}
+
+function renderTelemetry(): void {
+  const tasks = taskList.tasks;
+  const enabled = tasks.filter((t) => t.enabled);
+  $("task-kpi-running").textContent = tasks.filter((t) => t.running).length + " 运行中";
+  $("task-kpi-active").textContent = enabled.length + " / " + tasks.length + " 项";
+  $("task-kpi-active-sub").textContent =
+    enabled.length + " 启用调度 · " + (tasks.length - enabled.length) + " 暂停守护";
+  const soonest = enabled
+    .filter((t) => t.nextAtMs > 0)
+    .reduce<TaskRow | null>((acc, t) => (acc === null || t.nextAtMs < acc.nextAtMs ? t : acc), null);
+  $("task-kpi-next").textContent = soonest ? fmtCountdown(remainingSec(soonest)) : "—";
+  $("task-kpi-next-name").textContent = soonest ? soonest.name : "暂无启用中的任务";
+  const clock = clockData;
+  const p95 = clock && clock.p95Ms !== undefined ? clock.p95Ms : null;
+  $("task-kpi-p95").textContent = p95 === null ? "—" : "±" + Math.abs(p95).toFixed(2) + " ms";
+  $("task-kpi-p50").textContent =
+    clock && clock.p95Ms !== undefined
+      ? "采样 " + clock.skewCount + " 次 · P50 " + (clock.p50Ms ?? 0).toFixed(2) + " ms"
+      : "还没有触发偏差样本";
+  const base = clock ? clock.servers.find((s) => s.state === "base") : undefined;
+  $("task-kpi-base").textContent = base ? base.addr : "—";
+  $("task-kpi-base-badge").textContent = base ? "Stratum " + base.stratum : "未锁定";
+  $("task-kpi-base-sub").textContent = base
+    ? "RTT " + base.rttMs.toFixed(1) + " ms · 抖动 " + base.jitterMs.toFixed(2) + " ms"
+    : "还没有可用的授时基准源";
+}
+
+function renderStatusCounts(): void {
+  const tasks = taskList.tasks;
+  const counts: Record<string, number> = {
+    all: tasks.length,
+    enabled: tasks.filter((t) => t.enabled).length,
+    running: tasks.filter((t) => t.running).length,
+    failed: tasks.filter((t) => t.status === "failed" || t.status === "serve_abnormal").length,
+    disabled: tasks.filter((t) => !t.enabled).length,
+  };
+  document.querySelectorAll<HTMLElement>("#task-status-seg .seg-btn").forEach((btn) => {
+    const count = btn.querySelector<HTMLElement>(".seg-count");
+    if (count) count.textContent = String(counts[btn.dataset.status ?? ""] ?? 0);
+  });
+}
+
+function taskBadge(t: TaskRow): { badge: string; dot: string; text: string } {
+  if (t.running) return { badge: "badge-run", dot: "run", text: "运行中" };
+  if (t.status === "serve_abnormal") return { badge: "badge-err", dot: "err", text: t.statusText };
+  if (t.status === "failed") return { badge: "badge-err", dot: "err", text: t.statusText };
+  if (t.status === "skipped") return { badge: "badge-warn", dot: "warn", text: t.statusText };
+  if (!t.enabled) return { badge: "badge-muted", dot: "muted", text: "已停用" };
+  if (t.status === "ok") return { badge: "badge-ok", dot: "ok", text: t.statusText };
+  return { badge: "badge-muted", dot: "muted", text: t.statusText };
+}
+
+function precisionPill(v: number | null): string {
+  if (v === null) return '<span class="muted">—</span>';
+  const abs = Math.abs(v);
+  const cls = abs <= 1 ? "micro" : abs <= 5 ? "good" : "warn";
+  return '<span class="precision-pill ' + cls + '">Δ ' + signed(v) + " ms</span>";
+}
+
+function zapIcon(size: number): string {
+  return (
+    `<svg class="run-zap-icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">` +
+    '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>'
+  );
+}
+
+function kindEmblemIcon(kind: string): string {
+  if (kind === "exe") {
+    return (
+      '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>' +
+      '<polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>'
+    );
+  }
+  return (
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polyline points="16 7 21 12 16 17"/><polyline points="8 7 3 12 8 17"/><line x1="14" y1="5" x2="10" y2="19"/></svg>'
+  );
+}
+
+function runActionHTML(t: TaskRow, label: string, iconSize: number): string {
+  if (t.running) {
+    return `<button class="btn btn-xs btn-danger" data-act="stop" data-id="${t.id}" data-field="run" type="button">停止</button>`;
+  }
+  return (
+    `<button class="btn btn-xs" data-act="run" data-id="${t.id}" data-field="run" type="button">` +
+    zapIcon(iconSize) +
+    `${label}</button>`
+  );
+}
+
+function toggleSwitchHTML(t: TaskRow): string {
+  const label = t.enabled ? "停用任务" : "启用任务";
+  return `<button class="switch${t.enabled ? " on" : ""}" data-act="toggle" data-id="${t.id}" data-field="switch" type="button" aria-label="${label}"></button>`;
+}
+
+function taskCardHTML(t: TaskRow): string {
+  const status = taskBadge(t);
+  const nextText = t.enabled && t.nextAtMs > 0 ? "下次 " + t.next : "—";
+  const countdown = t.enabled ? (t.nextAtMs > 0 ? fmtCountdown(remainingSec(t)) : "—") : "调度已暂停";
+  return (
+    `<div class="task-card kind-${t.kind}${t.running ? " is-running" : ""}${t.enabled ? "" : " is-disabled"}" data-task-id="${t.id}">` +
+    '<div class="task-card-top"><div class="task-card-primary">' +
+    `<div class="task-kind-emblem ${t.kind}">${kindEmblemIcon(t.kind)}` +
+    `<span class="task-status-indicator"><span class="status-dot ${status.dot}"></span></span></div>` +
+    '<div class="task-heading">' +
+    `<div class="task-card-title" title="${t.name}">${t.name}</div>` +
+    '<div class="task-tags-row">' +
+    `<span class="kind-tag ${t.kind}">${t.kind}</span><span class="mode-tag">${t.mode}</span>` +
+    `<span class="badge ${status.badge}" data-field="badge"><span class="status-dot ${status.dot}"></span><span data-field="badge-text">${status.text}</span></span>` +
+    '</div></div></div><div class="task-card-switch">' +
+    toggleSwitchHTML(t) +
+    '</div></div><div class="task-cadence-block"><div class="cadence-row">' +
+    `<span class="cron-pill" title="原始 Cron: ${t.cron}">` +
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>' +
+    `<span class="cadence-text" data-field="next">${nextText}</span></span>` +
+    `<span class="next-tick-badge${t.enabled ? "" : " disabled"}" data-field="countdown">${countdown}</span>` +
+    '</div></div><div class="task-telemetry-block"><div class="telemetry-metrics-row">' +
+    `<div class="metric-cell"><span class="metric-label">最近对齐偏差</span><div class="metric-val" data-field="skew">${precisionPill(t.skewMs)}</div></div>` +
+    `<div class="metric-cell end"><span class="metric-label">最近执行耗时</span><div class="metric-val" data-field="duration">${t.duration}</div></div>` +
+    '</div></div><div class="task-card-foot">' +
+    `<span class="task-path" title="${t.path}">${t.path}</span>` +
+    '<div class="task-foot-actions">' +
+    runActionHTML(t, "立即运行", 12) +
+    `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${t.id}" type="button">日志</button>` +
+    `<button class="btn btn-xs btn-ghost" data-act="detail" data-id="${t.id}" type="button">配置</button>` +
+    "</div></div></div>"
+  );
+}
+
+const STREAMLINE_HEAD =
+  '<div class="streamline-header-row">' +
+  "<span></span><span>任务名称 / 路径</span><span>运行模式</span><span>Cron 调度</span>" +
+  '<span>下次触发</span><span>最近偏差</span><span>耗时</span>' +
+  '<span style="text-align:center">启用</span><span style="text-align:right">操作</span></div>';
+
+function taskStreamlineHTML(t: TaskRow): string {
+  const status = taskBadge(t);
+  return (
+    `<div class="streamline-row${t.running ? " is-running" : ""}" data-task-id="${t.id}">` +
+    `<span class="status-dot ${status.dot}"></span>` +
+    `<div style="min-width:0"><div class="sl-name" title="${t.name}">${t.name}</div>` +
+    `<div class="sl-path" title="${t.path}">${t.path}</div></div>` +
+    `<div class="sl-tags"><span class="kind-tag ${t.kind}">${t.kind}</span><span class="mode-tag">${t.mode}</span></div>` +
+    `<div class="sl-cell" title="${t.cron}">${t.cron}</div>` +
+    `<div class="sl-next${t.enabled ? "" : " off"}" data-field="next">${t.enabled ? t.next : "已停用"}</div>` +
+    `<div data-field="skew">${precisionPill(t.skewMs)}</div>` +
+    `<div class="sl-dur" data-field="duration">${t.duration}</div>` +
+    `<div class="sl-switch">${toggleSwitchHTML(t)}</div>` +
+    '<div class="sl-actions">' +
+    runActionHTML(t, "运行", 11) +
+    `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${t.id}" type="button">日志</button>` +
+    `<button class="btn btn-xs btn-ghost" data-act="del" data-id="${t.id}" type="button">删除</button>` +
+    "</div></div>"
+  );
+}
+
+function renderTaskChrome(): TaskRow[] {
+  updateRunningBadge();
+  $("task-syncing").style.display = taskList.syncing ? "" : "none";
+  renderTelemetry();
+  renderStatusCounts();
+  const rows = filterTasks();
   $("task-count").textContent = "共 " + rows.length + " / " + taskList.tasks.length + " 项";
-  const tbody = $("tasks-tbody");
-  $("tasks-empty").style.display = rows.length === 0 ? "flex" : "none";
-  tbody.innerHTML = rows
-    .map((t) => {
-      const upcoming = t.nextAtMs > 0;
-      const nextSub = t.enabled ? (upcoming ? fmtCountdown(remainingSec(t)) : "—") : "已停用";
-      const nextCls = t.enabled && upcoming ? "accent-text" : "muted";
-      const status = t.running ? "running" : t.status;
-      const dur = t.running ? "进行中" : t.duration;
-      const runBtn = t.running
-        ? `<button class="btn btn-xs btn-danger" data-act="stop" data-id="${t.id}" type="button">停止</button>`
-        : `<button class="btn btn-xs" data-act="run" data-id="${t.id}" type="button">运行</button>`;
-      return (
-        `<tr data-id="${t.id}" class="${state.selectedTaskId === t.id ? "selected" : ""}">` +
-        `<td><div class="task-cell-title"><span>${t.name}</span><span class="mode-tag">${t.mode}</span></div>` +
-        `<div class="task-cell-cron">${t.cron}</div></td>` +
-        `<td><span class="kind-tag ${t.kind}">${t.kind}</span></td>` +
-        `<td class="col-center"><button class="switch ${t.enabled ? "on" : ""}" data-act="toggle" data-id="${t.id}" type="button" aria-label="切换启用"></button></td>` +
-        `<td class="col-end"><div class="mono num">${t.enabled ? t.next : "—"}</div><div class="next-sub mono num ${nextCls}">${nextSub}</div></td>` +
-        `<td>${badgeHTML(status)}</td>` +
-        `<td class="col-end">${fmtSkew(t.skewMs)}</td>` +
-        `<td class="col-end mono num">${dur}</td>` +
-        `<td class="col-end"><div class="row-actions">${runBtn}` +
-        `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${t.id}" type="button">日志</button>` +
-        `<button class="btn btn-xs btn-danger" data-act="del" data-id="${t.id}" type="button">删除</button></div></td>` +
-        `</tr>`
-      );
-    })
-    .join("");
+  const hasRows = rows.length > 0;
+  $("task-matrix-container").style.display = hasRows && state.viewMode === "matrix" ? "grid" : "none";
+  $("task-streamline-container").style.display = hasRows && state.viewMode === "streamline" ? "flex" : "none";
+  $("task-empty-container").style.display = hasRows ? "none" : "flex";
+  return rows;
+}
+
+function elementFromHTML(html: string): HTMLElement {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html;
+  return tpl.content.firstElementChild as HTMLElement;
+}
+
+function taskSignature(t: TaskRow): string {
+  return [t.id, t.kind, t.mode, t.name, t.path, t.cron].join("\u0001");
+}
+
+function countdownText(t: TaskRow): string {
+  return t.enabled ? (t.nextAtMs > 0 ? fmtCountdown(remainingSec(t)) : "—") : "调度已暂停";
+}
+
+function setText(el: Element | null, value: string): void {
+  if (el && el.textContent !== value) el.textContent = value;
+}
+
+function patchTaskNode(node: HTMLElement, t: TaskRow, mode: TaskViewMode): void {
+  const status = taskBadge(t);
+  node.classList.toggle("is-running", t.running);
+  if (mode === "matrix") node.classList.toggle("is-disabled", !t.enabled);
+  node.querySelectorAll<HTMLElement>(".status-dot").forEach((dot) => {
+    dot.className = "status-dot " + status.dot;
+  });
+  const badge = node.querySelector<HTMLElement>('[data-field="badge"]');
+  if (badge) {
+    badge.className = "badge " + status.badge;
+    setText(badge.querySelector('[data-field="badge-text"]'), status.text);
+  }
+  const next = node.querySelector<HTMLElement>('[data-field="next"]');
+  if (mode === "matrix") {
+    setText(next, t.enabled && t.nextAtMs > 0 ? "下次 " + t.next : "—");
+    const countdown = node.querySelector<HTMLElement>('[data-field="countdown"]');
+    if (countdown) {
+      countdown.classList.toggle("disabled", !t.enabled);
+      setText(countdown, countdownText(t));
+    }
+  } else if (next) {
+    next.classList.toggle("off", !t.enabled);
+    setText(next, t.enabled ? t.next : "已停用");
+  }
+  const skew = node.querySelector<HTMLElement>('[data-field="skew"]');
+  if (skew) {
+    const html = precisionPill(t.skewMs);
+    if (skew.innerHTML !== html) skew.innerHTML = html;
+  }
+  setText(node.querySelector('[data-field="duration"]'), t.duration);
+  const sw = node.querySelector<HTMLElement>('[data-field="switch"]');
+  if (sw && !pendingToggles.has(t.id)) {
+    sw.classList.toggle("on", t.enabled);
+    sw.setAttribute("aria-label", t.enabled ? "停用任务" : "启用任务");
+  }
+  const run = node.querySelector<HTMLElement>('[data-field="run"]');
+  if (run && (run.dataset.act === "stop") !== t.running) {
+    const label = mode === "matrix" ? "立即运行" : "运行";
+    run.replaceWith(elementFromHTML(runActionHTML(t, label, mode === "matrix" ? 12 : 11)));
+  }
+}
+
+function syncTaskRows(
+  container: HTMLElement,
+  rows: TaskRow[],
+  cache: Map<string, TaskNodeEntry>,
+  mode: TaskViewMode,
+): void {
+  const build = mode === "matrix" ? taskCardHTML : taskStreamlineHTML;
+  const header = container.querySelector<HTMLElement>(":scope > .streamline-header-row");
+  let prev: Element | null = header;
+  const seen = new Set<string>();
+  rows.forEach((t) => {
+    seen.add(t.id);
+    const sig = taskSignature(t);
+    let entry = cache.get(t.id);
+    if (!entry) {
+      entry = { node: elementFromHTML(build(t)), sig };
+      cache.set(t.id, entry);
+    } else if (entry.sig !== sig) {
+      const node = elementFromHTML(build(t));
+      entry.node.replaceWith(node);
+      entry = { node, sig };
+      cache.set(t.id, entry);
+    } else {
+      patchTaskNode(entry.node, t, mode);
+    }
+    const inPlace = entry.node.parentElement === container && entry.node.previousElementSibling === prev;
+    if (!inPlace) {
+      if (prev) prev.after(entry.node);
+      else container.prepend(entry.node);
+    }
+    prev = entry.node;
+  });
+  cache.forEach((entry, id) => {
+    if (seen.has(id)) return;
+    entry.node.remove();
+    cache.delete(id);
+  });
+}
+
+function renderTasks(): void {
+  const rows = renderTaskChrome();
+  if (state.viewMode === "matrix") {
+    syncTaskRows($("task-matrix-container"), rows, matrixNodes, "matrix");
+    return;
+  }
+  const container = $("task-streamline-container");
+  if (!container.querySelector(".streamline-header-row")) {
+    container.insertAdjacentHTML("afterbegin", STREAMLINE_HEAD);
+  }
+  syncTaskRows(container, rows, streamlineNodes, "streamline");
+}
+
+function refreshTaskLive(): void {
+  renderTaskChrome();
+  const byId = new Map(taskList.tasks.map((t) => [t.id, t] as const));
+  const cache = state.viewMode === "matrix" ? matrixNodes : streamlineNodes;
+  cache.forEach((entry, id) => {
+    const t = byId.get(id);
+    if (t) patchTaskNode(entry.node, t, state.viewMode);
+  });
+}
+
+function setViewMode(mode: TaskViewMode): void {
+  state.viewMode = mode;
+  $("btn-view-matrix").classList.toggle("active", mode === "matrix");
+  $("btn-view-streamline").classList.toggle("active", mode === "streamline");
+  renderTasks();
 }
 
 async function loadLogOutput(): Promise<void> {
@@ -248,35 +534,31 @@ function renderLogs(): void {
   const select = $<HTMLSelectElement>("log-task-select");
   select.innerHTML = taskList.tasks
     .map(
-      (t) => `<option value="${t.id}"${t.id === state.logTaskId ? " selected" : ""}>${t.name}</option>`,
+      (t) =>
+        `<option value="${t.id}"${t.id === state.logTaskId ? " selected" : ""}>${escapeHTML(t.name)} (${t.kind})</option>`,
     )
     .join("");
   const taskRuns = logRuns;
   $("log-run-list").innerHTML = taskRuns.length
     ? taskRuns
         .map((r) => {
-          const sum = r.active
-            ? "实时追加中"
-            : r.manual
-              ? r.duration + " · 手动触发"
-              : r.skew === null
-                ? r.duration
-                : r.duration + " · Δ" + signed(r.skew, 1) + "ms";
+          const meta = (r.manual ? "手动触发" : "定时脉冲") + " · " + r.duration;
+          const skew =
+            r.skew === null ? "" : `<span class="run-skew-tag accent-text">Δ ${signed(r.skew)}ms</span>`;
           return (
-            `<div class="run-item ${r.id === state.logRunId ? "active" : ""}" data-run="${r.id}">` +
-            `<div class="run-item-top"><span class="run-item-time num">${r.time}</span>${badgeHTML(r.status)}</div>` +
-            `<div class="run-item-sub"><span class="mono">${r.mode}</span><span class="num">${sum}</span></div>` +
-            `</div>`
+            `<div class="run-card-item${r.id === state.logRunId ? " active" : ""}" data-run="${r.id}">` +
+            `<div class="run-item-top"><span class="run-timestamp">${r.time}</span>${badgeHTML(r.status)}</div>` +
+            `<div class="run-item-meta"><span class="mode-tag">${r.mode}</span>` +
+            `<span class="muted num">${meta}</span>${skew}</div></div>`
           );
         })
         .join("")
-    : '<div class="empty-box">' +
-      (taskList.tasks.length ? "这个任务还没有运行记录" : "还没有任务") +
+    : '<div class="console-empty-banner">' +
+      (taskList.tasks.length ? "该任务暂无历史运行记录" : "还没有任务") +
       "</div>";
 
   const run = taskRuns.find((r) => r.id === state.logRunId);
-  $("log-run-id").textContent = run ? run.id : "—";
-  $("log-run-badge").innerHTML = run ? badgeHTML(run.status) : "";
+  $("terminal-run-id").textContent = run ? run.id : "—";
   $("log-active-hint").style.display = run && run.active ? "" : "none";
   const cleared = run !== undefined && state.clearedRuns.has(run.id);
   const output = run && logOutput && logOutput.runId === run.id ? logOutput : null;
@@ -292,130 +574,163 @@ function renderLogs(): void {
   $<HTMLButtonElement>("btn-copy-logs").disabled = visible.length === 0;
   $<HTMLButtonElement>("btn-clear-logs").disabled = !run || run.active || rawLines.length === 0;
 
-  if (run) {
-    let meta =
-      `<span class="meta-kv"><span class="k">模式</span><span class="v mono">${run.mode}</span></span>` +
-      `<span class="meta-kv"><span class="k">开始</span><span class="v mono num">${run.time}</span></span>` +
-      `<span class="meta-kv"><span class="k">耗时</span><span class="v mono num">${run.duration}</span></span>` +
-      `<span class="meta-kv"><span class="k">退出码</span><span class="v mono num">${run.code}</span></span>` +
-      `<span class="meta-kv"><span class="k">触发</span><span class="v">${run.manual ? "手动触发" : "定时触发"}</span></span>`;
-    if (!run.manual) {
-      meta += `<span class="meta-kv"><span class="k">面板偏差</span><span class="v">${fmtSkew(run.skew)}</span></span>`;
-    }
-    if (run.taskSkew !== null) {
-      meta += `<span class="meta-kv"><span class="k">任务自报</span><span class="v">${fmtSkew(run.taskSkew)}</span></span>`;
-    }
-    $("log-meta-strip").innerHTML = meta;
-  } else {
-    $("log-meta-strip").innerHTML = "";
-  }
+  $("log-telemetry-ribbon").innerHTML = run
+    ? `<span class="telemetry-chip">运行模式: <span class="val">${run.mode}</span></span>` +
+      `<span class="telemetry-chip">开始时刻: <span class="val num">${run.time}</span></span>` +
+      `<span class="telemetry-chip">耗时: <span class="val num">${run.duration}</span></span>` +
+      `<span class="telemetry-chip">退出码: <span class="val num">${run.code}</span></span>` +
+      `<span class="telemetry-chip">面板偏差: <span class="val num accent-text">${run.skew === null ? "手动触发" : signed(run.skew) + " ms"}</span></span>` +
+      `<span class="telemetry-chip">任务自报: <span class="val num ok-text">${run.taskSkew === null ? "—" : signed(run.taskSkew) + " ms"}</span></span>`
+    : "";
 
-  const consoleEl = $("log-console");
+  const bodyEl = $("terminal-body");
   if (visible.length === 0) {
-    const msg = cleared ? "本次运行日志已清空" : rawLines.length ? "无匹配日志行" : "这次运行还没有输出";
-    consoleEl.innerHTML = '<div class="console-empty">' + msg + "</div>";
-  } else {
-    consoleEl.innerHTML = visible
-      .map(
-        (l) =>
-          `<div class="console-line ${l.stream === "err" ? "err" : ""}">` +
-          `<span class="console-no num">${l.no}</span>` +
-          `<span class="console-ts num">${l.ts}</span>` +
-          `<span class="console-stream">${l.stream}</span>` +
-          `<span class="console-text">${l.text}</span></div>`,
-      )
-      .join("");
+    const msg = cleared ? "本次运行日志已清空" : rawLines.length ? "无匹配日志行输出" : "这次运行还没有输出";
+    bodyEl.innerHTML = '<div class="console-empty-banner">' + msg + "</div>";
+    return;
   }
+  bodyEl.innerHTML = visible
+    .map(
+      (l) =>
+        `<div class="console-row ${l.stream === "err" ? "err" : ""}">` +
+        `<span class="c-no">${l.no}</span>` +
+        `<span class="c-ts">${l.ts}</span>` +
+        `<span class="c-stream">${l.stream}</span>` +
+        `<span class="c-content">${escapeHTML(l.text)}</span></div>`,
+    )
+    .join("");
+  if (state.logFollow) bodyEl.scrollTop = bodyEl.scrollHeight;
 }
 
 function fmtMs(v: number | undefined): string {
   return v === undefined ? "—" : v.toFixed(2) + " ms";
 }
 
+const CALIBRATE_ICON =
+  '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>';
+
 function renderCalibrateButton(busy: boolean): void {
   const btn = $<HTMLButtonElement>("btn-calibrate");
   btn.disabled = busy;
-  btn.textContent = busy ? "校准中…" : "立即校准";
+  btn.innerHTML = busy ? "正在进行多轮多源校准…" : CALIBRATE_ICON + "立即多轮校准";
+}
+
+function offsetNote(v: number): string {
+  if (v > 0) return "本机时钟慢于标准时间";
+  if (v < 0) return "本机时钟快于标准时间";
+  return "与标准时间一致";
+}
+
+function offsetPill(v: number): string {
+  if (v > 0) return "比标准时间慢 " + v.toFixed(2) + " ms";
+  if (v < 0) return "比标准时间快 " + Math.abs(v).toFixed(2) + " ms";
+  return "与标准时间一致";
 }
 
 function renderClock(): void {
   const c = clockData;
   if (!c) return;
   const base = c.servers.find((s) => s.state === "base");
-  $("kpi-offset").textContent = Math.abs(c.offsetMs).toFixed(2) + " ms";
-  $("kpi-offset-dir").textContent =
-    c.offsetMs > 0 ? "本机时钟慢于标准时间" : c.offsetMs < 0 ? "本机时钟快于标准时间" : "与标准时间一致";
-  $("kpi-cal-meta").textContent = "上次校准：" + c.lastCalibration + " · 自动校准间隔 " + c.interval;
-  $("kpi-base").textContent = base ? base.addr : "—";
+  $("kpi-offset").textContent = signed(c.offsetMs) + " ms";
+  $("kpi-offset-dir").textContent = offsetNote(c.offsetMs);
+  $("kpi-cal-meta").textContent = "上次校准: " + c.lastCalibration + " · 自动间隔 " + c.interval;
+  $("hero-drift-pill").textContent = offsetPill(c.offsetMs);
+  $("hero-accuracy").textContent =
+    c.p95Ms === undefined ? "误差范围 —" : "误差范围 ±" + c.p95Ms.toFixed(2) + "ms";
+  $("hero-drift-rate").textContent =
+    c.driftPpm === undefined ? "漂移率 —" : "漂移率 " + signed(c.driftPpm) + " ppm";
+  const baseEl = $("kpi-base");
+  baseEl.textContent = base ? base.addr : "—";
+  baseEl.title = base ? base.addr : "";
   $("kpi-base-sub").textContent = base
-    ? "Stratum " + base.stratum + " · RTT " + base.rttMs.toFixed(1) + " ms"
+    ? "Stratum " + base.stratum + " · RTT " + base.rttMs.toFixed(1) + " ms · 抖动 " + base.jitterMs.toFixed(2) + " ms"
     : c.servers.length > 0
       ? "本轮没有可用基准源"
       : "还没有配置 NTP 服务器";
   $("kpi-p95").textContent = fmtMs(c.p95Ms);
   $("kpi-p50").textContent = "P50 " + fmtMs(c.p50Ms) + " · P99 " + fmtMs(c.p99Ms);
-  const sampleMeta = $("sample-meta");
-  sampleMeta.textContent = c.error
-    ? c.error
-    : (base ? base.addr + " · " : "") +
-      c.samples.length +
-      " 次采样" +
-      (base ? " · 抖动 " + base.jitterMs.toFixed(2) + " ms" : "");
-  sampleMeta.className = "surface-meta num" + (c.error ? " danger-text" : "");
-  $("trigger-meta").textContent =
-    "样本 " + c.skewCount + " 次 · P50 " + fmtMs(c.p50Ms) + " · P95 " + fmtMs(c.p95Ms);
   renderSampleChart();
-  renderServerRows(c.servers);
-  renderTriggerRows();
+  renderServerNodes(c.servers);
+  renderTriggerFeed();
   renderCalibrateButton(c.busy);
 }
 
-function renderServerRows(servers: ServerRow[]): void {
+function serverBadge(s: ServerRow): string {
+  if (s.state === "base") {
+    return '<span class="badge badge-brand"><span class="status-dot brand"></span>基准源</span>';
+  }
+  if (s.state === "err") {
+    return `<span class="badge badge-err" title="${escapeHTML(s.err ?? "")}"><span class="status-dot err"></span>不可用</span>`;
+  }
+  if (s.state === "pending") {
+    return '<span class="badge badge-muted"><span class="status-dot muted"></span>待采样</span>';
+  }
+  return '<span class="badge badge-ok"><span class="status-dot ok"></span>可用</span>';
+}
+
+function serverCell(label: string, value: string): string {
+  return `<div><div class="server-sub-k">${label}</div><div class="server-sub-v">${value}</div></div>`;
+}
+
+function renderServerNodes(servers: ServerRow[]): void {
+  const container = $("server-cards-container");
   if (servers.length === 0) {
-    $("servers-tbody").innerHTML =
-      '<tr><td colspan="6"><div class="empty-box">还没有配置 NTP 服务器</div></td></tr>';
+    container.innerHTML =
+      '<div class="console-empty-banner" style="grid-column:1 / -1">还没有配置 NTP 服务器</div>';
     return;
   }
-  $("servers-tbody").innerHTML = servers
+  const dash = '<span class="muted">—</span>';
+  container.innerHTML = servers
     .map((s) => {
-      let badge = '<span class="badge badge-ok"><span class="status-dot ok"></span>可用</span>';
-      if (s.state === "base") {
-        badge = '<span class="badge badge-brand"><span class="status-dot brand"></span>基准源</span>';
-      }
-      if (s.state === "err") {
-        badge = `<span class="badge badge-err" title="${s.err ?? ""}"><span class="status-dot err"></span>不可用</span>`;
-      }
-      if (s.state === "pending") {
-        badge = '<span class="badge badge-muted"><span class="status-dot muted"></span>待采样</span>';
-      }
       const ok = s.state === "base" || s.state === "ok";
       return (
-        `<tr><td class="mono">${s.addr}</td>` +
-        `<td class="col-end mono num">${ok ? String(s.stratum) : '<span class="muted">—</span>'}</td>` +
-        `<td class="col-end mono num">${ok ? signed(s.offsetMs) + " ms" : '<span class="muted">—</span>'}</td>` +
-        `<td class="col-end mono num">${ok ? s.rttMs.toFixed(1) + " ms" : '<span class="muted">—</span>'}</td>` +
-        `<td class="col-end mono num">${ok ? s.jitterMs.toFixed(2) + " ms" : '<span class="muted">—</span>'}</td>` +
-        `<td>${badge}</td></tr>`
+        `<div class="server-node-card${s.state === "base" ? " is-base" : ""}">` +
+        '<div class="server-node-top">' +
+        `<div class="server-addr" title="${escapeHTML(s.addr)}">${escapeHTML(s.addr)}</div>` +
+        serverBadge(s) +
+        '</div><div class="server-telemetry-grid">' +
+        serverCell("Stratum", ok ? String(s.stratum) : dash) +
+        serverCell("Offset", ok ? signed(s.offsetMs) + "ms" : dash) +
+        serverCell("RTT", ok ? s.rttMs.toFixed(1) + "ms" : dash) +
+        serverCell("Jitter", ok ? s.jitterMs.toFixed(2) + "ms" : dash) +
+        "</div></div>"
       );
     })
     .join("");
 }
 
-function renderTriggerRows(): void {
-  const rows = triggerRuns.filter((r) => r.skew !== null);
+function triggerGrade(v: number): "micro" | "good" | "warn" {
+  const abs = Math.abs(v);
+  return abs <= 1 ? "micro" : abs <= 5 ? "good" : "warn";
+}
+
+function triggerGradeLabel(grade: "micro" | "good" | "warn"): string {
+  if (grade === "micro") return "极致 (<1ms)";
+  if (grade === "good") return "良好 (<5ms)";
+  return "漂移超标";
+}
+
+function renderTriggerFeed(): void {
+  const rows = triggerRuns.filter((r): r is RunRow & { skew: number } => r.skew !== null);
   if (rows.length === 0) {
-    $("triggers-tbody").innerHTML =
-      '<tr><td colspan="5"><div class="empty-box">还没有定时触发的偏差样本</div></td></tr>';
+    $("trigger-feed-list").innerHTML =
+      '<div class="console-empty-banner">还没有定时触发的偏差样本</div>';
     return;
   }
-  $("triggers-tbody").innerHTML = rows
+  $("trigger-feed-list").innerHTML = rows
     .map((r) => {
       const task = taskList.tasks.find((t) => t.id === r.taskId);
+      const name = task ? task.name : r.taskId;
+      const grade = triggerGrade(r.skew);
       return (
-        `<tr><td>${task ? task.name : r.taskId}</td><td><span class="mode-tag">${r.mode}</span></td>` +
-        `<td class="col-end mono num">${fmtTarget(r.scheduledMs)}</td>` +
-        `<td class="col-end">${fmtSkew(r.skew)}</td>` +
-        `<td class="col-end">${fmtSkew(r.taskSkew)}</td></tr>`
+        '<div class="trigger-feed-item">' +
+        `<div style="font-weight:600;color:var(--kumo-ink-strong)" title="${escapeHTML(name)}">${escapeHTML(name)}</div>` +
+        `<div><span class="mode-tag">${r.mode}</span></div>` +
+        `<div class="mono num muted">${fmtTarget(r.scheduledMs)}</div>` +
+        `<div class="mono num" style="font-weight:600;color:${grade === "micro" ? "var(--kumo-ok)" : "var(--kumo-warn)"}">${signed(r.skew)} ms</div>` +
+        `<div class="mono num muted">${r.taskSkew === null ? "—" : signed(r.taskSkew) + " ms"}</div>` +
+        `<div><span class="precision-pill ${grade}">${triggerGradeLabel(grade)}</span></div>` +
+        "</div>"
       );
     })
     .join("");
@@ -438,81 +753,86 @@ function fmtTarget(ms: number): string {
   );
 }
 
+function setWaveformReadout(text: string, danger: boolean): void {
+  const el = $("waveform-readout");
+  el.className = "muted mono num" + (danger ? " danger-text" : "");
+  el.textContent = text;
+}
+
 function renderSampleChart(): void {
-  const svg = $("sample-chart");
+  const svg = $("sample-chart-v2");
   const rectW = Math.round(svg.getBoundingClientRect().width);
   const w = rectW > 0 ? rectW : lastChartWidth || 760;
-  const h = 204;
+  const h = 200;
   lastChartWidth = w;
   svg.setAttribute("viewBox", "0 0 " + w + " " + h);
-  const pad = { l: 44, r: 20, t: 18, b: 26 };
-  const pw = Math.max(w - pad.l - pad.r, 1);
+  const pad = { l: 50, r: 24, t: 24, b: 32 };
+  const pw = Math.max(120, w - pad.l - pad.r);
   const ph = h - pad.t - pad.b;
   const samples = clockData ? clockData.samples : [];
-  const count = samples.length;
-  if (count === 0) {
-    svg.innerHTML = `<text x="${(w / 2).toFixed(1)}" y="${(h / 2).toFixed(1)}" text-anchor="middle" fill="#71717a" font-size="11">本轮还没有采样数据</text>`;
-    $("sample-hover-readout").textContent = "Offset (ms)";
+  if (samples.length === 0) {
+    svg.innerHTML = `<text x="${(w / 2).toFixed(1)}" y="${(h / 2).toFixed(1)}" text-anchor="middle" fill="#94a3b8" font-size="11" font-family="JetBrains Mono">本轮还没有采样数据</text>`;
+    setWaveformReadout(clockData?.error ?? "本轮还没有采样数据", clockData?.error !== undefined);
     return;
   }
   const reference = clockData ? clockData.offsetMs : 0;
   const values = samples.map((s) => s.offsetMs).concat(reference);
-  let lo = Math.min(...values);
-  let hi = Math.max(...values);
-  if (hi - lo < 0.2) {
-    const mid = (lo + hi) / 2;
-    lo = mid - 0.1;
-    hi = mid + 0.1;
-  } else {
-    const margin = (hi - lo) * 0.15;
-    lo -= margin;
-    hi += margin;
-  }
+  const lo = Math.min(...values) - 0.2;
+  const hi = Math.max(...values) + 0.2;
   const yOf = (v: number) => pad.t + ph * (1 - (v - lo) / (hi - lo));
-  const xOf = (i: number) => (count > 1 ? pad.l + (pw * i) / (count - 1) : pad.l + pw / 2);
-  const decimals = hi - lo >= 2 ? 1 : 2;
+  const xOf = (i: number) =>
+    samples.length > 1 ? pad.l + (pw * i) / (samples.length - 1) : pad.l + pw / 2;
   let out = "";
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i <= 3; i += 1) {
     const tv = lo + ((hi - lo) * i) / 3;
     const y = yOf(tv);
-    out += `<line x1="${pad.l}" y1="${y}" x2="${w - pad.r}" y2="${y}" stroke="#e4e4e7" stroke-width="1"/>`;
-    out += `<text x="${pad.l - 8}" y="${y + 4}" text-anchor="end" fill="#71717a" font-size="11">${tv.toFixed(decimals)}</text>`;
+    out += `<line x1="${pad.l}" y1="${y.toFixed(1)}" x2="${w - pad.r}" y2="${y.toFixed(1)}" stroke="rgba(15,23,42,0.06)" stroke-width="1"/>`;
+    out += `<text x="${pad.l - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#94a3b8" font-size="11" font-family="JetBrains Mono">${tv.toFixed(2)}</text>`;
   }
-  const baseY = yOf(reference);
-  out += `<line x1="${pad.l}" y1="${baseY}" x2="${w - pad.r}" y2="${baseY}" stroke="#a1a1aa" stroke-width="1" stroke-dasharray="4 4"/>`;
-  const pts = samples.map((s, i) => xOf(i).toFixed(1) + "," + yOf(s.offsetMs).toFixed(1)).join(" ");
-  out += `<polyline fill="none" stroke="#056dff" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${pts}"/>`;
-  const hitW = count > 1 ? Math.min(96, Math.max(40, pw / (count - 1))) : pw;
+  const refY = yOf(reference);
+  out += `<line x1="${pad.l}" y1="${refY.toFixed(1)}" x2="${w - pad.r}" y2="${refY.toFixed(1)}" stroke="#f6821f" stroke-width="1.5" stroke-dasharray="4 4"/>`;
+  const pts = samples
+    .map((s, i) => xOf(i).toFixed(1) + "," + yOf(s.offsetMs).toFixed(1))
+    .join(" ");
+  out += `<polyline fill="none" stroke="#056dff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="${pts}"/>`;
+  const hitW = Math.min(80, Math.max(40, pw / Math.max(1, samples.length)));
   samples.forEach((s, i) => {
     const x = xOf(i);
     const y = yOf(s.offsetMs);
-    out += `<text x="${x.toFixed(1)}" y="${h - 6}" text-anchor="middle" fill="#71717a" font-size="11">#${s.idx}</text>`;
     if (i === state.selectedSampleIdx) {
-      out += `<line x1="${x.toFixed(1)}" y1="${pad.t}" x2="${x.toFixed(1)}" y2="${h - pad.b}" stroke="#a1a1aa" stroke-width="1"/>`;
-      out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4.5" fill="#056dff" stroke="#ffffff" stroke-width="2"/>`;
-      const bw = 76;
-      const bh = 20;
-      const bx = Math.min(Math.max(x - bw / 2, pad.l), w - pad.r - bw);
-      const by = y - bh - 8 >= 4 ? y - bh - 8 : y + 10;
-      out += `<rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="${bh}" rx="4" fill="#ffffff" stroke="#d4d4d8"/>`;
-      out += `<text x="${(bx + bw / 2).toFixed(1)}" y="${(by + 14).toFixed(1)}" text-anchor="middle" fill="#18181b" font-size="11">${signed(s.offsetMs)} ms</text>`;
+      const tipW = 84;
+      const tipH = 22;
+      const tipX = Math.max(pad.l, Math.min(w - pad.r - tipW, x - tipW / 2));
+      const tipY = y - 30 < 4 ? y + 10 : y - 30;
+      out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" fill="#056dff" stroke="#ffffff" stroke-width="2.5"/>`;
+      out += `<rect x="${tipX.toFixed(1)}" y="${tipY.toFixed(1)}" width="${tipW}" height="${tipH}" rx="4" fill="#0f172a"/>`;
+      out += `<text x="${(tipX + tipW / 2).toFixed(1)}" y="${(tipY + 15).toFixed(1)}" text-anchor="middle" fill="#ffffff" font-size="11" font-family="JetBrains Mono">${signed(s.offsetMs)}ms</text>`;
     } else {
-      out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.5" fill="#ffffff" stroke="#056dff" stroke-width="2"/>`;
+      out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" fill="#ffffff" stroke="#056dff" stroke-width="2"/>`;
     }
-    out += `<rect data-sample="${i}" x="${(x - hitW / 2).toFixed(1)}" y="${pad.t}" width="${hitW.toFixed(1)}" height="${ph}" fill="transparent" style="cursor:pointer"/>`;
+    out += `<text x="${x.toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="#64748b" font-size="11" font-family="JetBrains Mono">#${s.idx}</text>`;
+    const hitX = Math.max(0, Math.min(w - hitW, x - hitW / 2));
+    out += `<rect data-sample-idx="${i}" x="${hitX.toFixed(1)}" y="${pad.t}" width="${hitW.toFixed(1)}" height="${ph}" fill="transparent" style="cursor:pointer"/>`;
   });
   svg.innerHTML = out;
-  const sel = samples[state.selectedSampleIdx];
-  $("sample-hover-readout").textContent = sel
-    ? "采样 #" + sel.idx + " · Offset " + signed(sel.offsetMs) + " ms · RTT " + sel.rttMs.toFixed(1) + " ms"
-    : "Offset (ms)";
+  const sel = samples[state.selectedSampleIdx] ?? samples[0];
+  const error = clockData?.error;
+  if (error !== undefined) {
+    setWaveformReadout(error, true);
+    return;
+  }
+  setWaveformReadout(
+    sel ? `采样 #${sel.idx} · 偏移 ${signed(sel.offsetMs)} ms · RTT ${sel.rttMs.toFixed(1)} ms · 经多轮滤波` : "本轮还没有采样数据",
+    false,
+  );
 }
 
 function applyClock(next: ClockState): void {
   clockData = next;
   const count = next.samples.length;
   if (state.selectedSampleIdx > count - 1) state.selectedSampleIdx = Math.max(count - 1, 0);
-  $("side-offset").textContent = signed(next.offsetMs) + " ms";
+  $("side-live-drift").textContent = signed(next.offsetMs) + " ms";
+  renderTelemetry();
   if (state.page === "clock") renderClock();
 }
 
@@ -523,12 +843,11 @@ async function refreshClock(): Promise<void> {
 }
 
 async function runCalibration(): Promise<void> {
-  const btn = $<HTMLButtonElement>("btn-calibrate");
-  btn.disabled = true;
-  btn.textContent = "校准中…";
+  renderCalibrateButton(true);
   try {
     applyClock(await Pulse.sampleNow());
   } catch (err) {
+    renderCalibrateButton(clockData?.busy ?? false);
     showErrorDialog("立即校准失败", err);
   }
 }
@@ -605,35 +924,40 @@ function renderSettings(): void {
   $<HTMLTextAreaElement>("set-servers").value = settingsDraft.servers.join("\n");
   $("set-days-chips").innerHTML = view
     ? view.retentionChoices
-        .map((days) => `<button class="btn btn-sm" data-days="${days}" type="button">${days} 天</button>`)
+        .map(
+          (days) =>
+            `<button class="chip-btn${days === settingsDraft.retentionDays ? " active" : ""}" data-days="${days}" type="button">${days} 天</button>`,
+        )
         .join("")
     : "";
-  document.querySelectorAll<HTMLElement>("#set-days-chips [data-days]").forEach((b) => {
-    b.classList.toggle("btn-chip-active", Number(b.dataset.days) === settingsDraft.retentionDays);
-  });
   $("set-interval-seg").innerHTML = view
     ? view.intervalChoices
         .map(
           (minutes) =>
-            `<button class="seg-btn" data-min="${minutes}" type="button">${intervalLabel(minutes)}</button>`,
+            `<button class="seg-btn${minutes === settingsDraft.calibrateMinutes ? " active" : ""}" data-min="${minutes}" type="button">${intervalLabel(minutes)}</button>`,
         )
         .join("")
     : "";
-  document.querySelectorAll<HTMLElement>("#set-interval-seg .seg-btn").forEach((b) => {
-    b.classList.toggle("active", Number(b.dataset.min) === settingsDraft.calibrateMinutes);
-  });
   const dirty = settingsDirty();
-  $("settings-conflict-box").style.display = settingsConflict ? "flex" : "none";
-  const hint = $("settings-hint");
-  hint.textContent = view?.configError ? view.configError : dirty ? "有未保存的更改" : "";
-  hint.className = view?.configError ? "hint danger-text" : "hint";
+  const indicator = $("settings-dirty-indicator");
+  const configError = view?.configError;
+  if (configError) {
+    indicator.className = "dirty-indicator";
+    indicator.innerHTML = `<span class="status-dot err"></span><span class="danger-text">${escapeHTML(configError)}</span>`;
+  } else {
+    indicator.className = "dirty-indicator" + (dirty ? " has-changes" : "");
+    indicator.innerHTML = dirty
+      ? '<span class="status-dot warn"></span><span>发现未保存的配置更改</span>'
+      : '<span class="status-dot ok"></span><span>配置已是最新状态</span>';
+  }
   $("btn-discard-settings").style.display = dirty ? "" : "none";
-  $<HTMLButtonElement>("btn-save-settings").disabled = !dirty || settingsConflict;
+  $<HTMLButtonElement>("btn-save-settings").disabled = !dirty;
 }
 
 async function openTaskDetail(id: string): Promise<void> {
   state.selectedTaskId = id;
   state.detailError = "";
+  state.detailTab = "overview";
   state.detailReveal.clear();
   renderTasks();
   try {
@@ -711,61 +1035,89 @@ function renderTaskDetail(): void {
   const dirty = isDetailDirty();
   $("detail-title").textContent = t.name;
   $("detail-kind").innerHTML = `<span class="kind-tag ${t.kind}">${t.kind}</span>`;
-  const recent = state.detailRuns.slice(0, 3);
+  $("detail-status").innerHTML = badgeHTML(t.running ? "running" : t.status);
+  document.querySelectorAll<HTMLElement>("#detail-tabs .m-tab").forEach((tab) => {
+    tab.classList.toggle("active", tab.dataset.tab === state.detailTab);
+  });
+  let body: string;
+  if (state.detailTab === "overview") body = detailOverviewHTML(t);
+  else if (state.detailTab === "schedule") body = detailScheduleHTML(d, t);
+  else body = detailParamsHTML(d, t);
+  $("detail-body").innerHTML = body;
+  $("detail-hint").textContent = state.detailError || (dirty ? "有未保存的更改" : "");
+  $("detail-hint").className = "hint" + (state.detailError ? " danger-text" : "");
+  $("btn-discard-detail").style.display = dirty ? "" : "none";
+  $<HTMLButtonElement>("btn-save-detail").disabled = !dirty;
+}
+
+function detailOverviewHTML(t: TaskRow): string {
   const runAction = t.running
     ? '<button class="btn btn-sm btn-danger" id="detail-stop" type="button">停止运行</button>'
-    : '<button class="btn btn-sm" id="detail-run" type="button">立即运行一次</button>';
+    : `<button class="btn btn-sm" id="detail-run" type="button">${zapIcon(13)}立即运行一次</button>`;
   let body =
-    '<div class="field-row" style="justify-content:space-between">' +
-    `<div class="field-row">${runAction}<button class="btn btn-sm" id="detail-logs" type="button">查看运行日志</button>` +
+    '<div class="detail-action-bar"><div class="detail-action-group">' +
+    runAction +
+    '<button class="btn btn-sm btn-accent-soft" id="detail-logs" type="button">查看运行日志</button>' +
     '<button class="btn btn-sm btn-danger" id="detail-delete" type="button">删除任务</button></div>' +
-    `<div class="field-row"><span class="muted">启用调度</span><button class="switch ${t.enabled ? "on" : ""}" id="detail-enable" type="button"></button></div></div>`;
+    `<div class="detail-enable"><span>启用调度</span><button class="switch${t.enabled ? " on" : ""}" id="detail-enable" type="button" aria-label="${t.enabled ? "停用任务" : "启用任务"}"></button></div></div>`;
   if (t.status === "serve_abnormal") {
     body +=
       '<div class="banner banner-danger" style="justify-content:space-between"><span class="banner-main"><span class="status-dot err"></span><span>serve 进程连续失败，已暂停并等待手动恢复</span></span><button class="btn btn-xs" id="detail-resume-serve" type="button">恢复 serve</button></div>';
   }
   body +=
-    '<div class="obs-grid">' +
-    `<div><div class="obs-k">任务类型</div><div class="obs-v mono">${t.kind}</div></div>` +
-    `<div><div class="obs-k">元数据来源</div><div class="obs-v">${t.kind === "exe" ? "describe 子命令" : "文件头部注释"}</div></div>` +
-    `<div><div class="obs-k">上次结果</div><div class="obs-v">${badgeHTML(t.running ? "running" : t.status)}</div></div>` +
-    `<div><div class="obs-k">上次耗时</div><div class="obs-v mono num">${t.running ? "进行中" : t.duration}</div></div>` +
-    (t.serveState ? `<div><div class="obs-k">serve 状态</div><div class="obs-v">${t.serveState}</div></div>` : "") +
-    `<div class="obs-item full"><div class="obs-k">任务文件</div><div class="obs-v mono">${t.path}</div></div></div>`;
-  if (recent.length) {
-    body +=
-      '<div class="detail-section"><h3 class="section-kicker">最近运行</h3><div class="mini-runs">' +
-      recent
-        .map(
-          (r) =>
-            `<div class="mini-run-row"><span class="mono num">${r.time}</span>${badgeHTML(r.status)}` +
-            `<span class="mono num muted" style="margin-left:auto">${r.duration}</span>` +
-            `<button class="btn btn-xs btn-accent-soft" data-jump-run="${r.id}" type="button">输出</button></div>`,
-        )
-        .join("") +
-      "</div></div>";
-  }
+    '<div class="detail-obs-grid">' +
+    `<div class="obs-cell"><span class="obs-k">任务类型</span><span class="obs-v mono">${t.kind}</span></div>` +
+    `<div class="obs-cell"><span class="obs-k">元数据来源</span><span class="obs-v">${t.kind === "exe" ? "describe 子命令" : "文件头部注释"}</span></div>` +
+    `<div class="obs-cell"><span class="obs-k">运行模式</span><span class="obs-v mono">${t.mode}</span></div>` +
+    `<div class="obs-cell"><span class="obs-k">最近执行耗时</span><span class="obs-v mono num">${t.duration}</span></div>` +
+    (t.serveState
+      ? `<div class="obs-cell full"><span class="obs-k">serve 状态</span><span class="obs-v mono">${t.serveState}</span></div>`
+      : "") +
+    `<div class="obs-cell full"><span class="obs-k">任务文件路径</span><span class="obs-v mono">${t.path}</span></div></div>`;
+  const recent = state.detailRuns.slice(0, 3);
+  body += '<div class="detail-section"><h3 class="section-kicker">近期执行历史</h3>';
   body +=
-    '<div class="detail-section"><h3 class="section-kicker">基本配置</h3>' +
-    `<div class="field"><label class="field-label" for="d-name">显示名</label><input class="input" id="d-name" value="${d.name}" maxlength="64"></div>` +
-    `<div class="field"><label class="field-label" for="d-cron">Cron 表达式</label><input class="input mono" id="d-cron" value="${d.cron}">` +
+    recent.length > 0
+      ? '<div class="mini-runs">' +
+        recent
+          .map(
+            (r) =>
+              `<div class="mini-run-row"><span class="mono num">${r.time}</span>${badgeHTML(r.status)}` +
+              `<span class="mono num muted">${r.duration}</span>` +
+              `<span class="mono num accent-text" style="margin-left:auto">${r.skew === null ? "手动触发" : "Δ " + signed(r.skew) + " ms"}</span>` +
+              `<button class="btn btn-xs btn-accent-soft" data-jump-run="${r.id}" type="button">输出</button></div>`,
+          )
+          .join("") +
+        "</div>"
+      : '<div class="muted">暂无运行记录</div>';
+  body += "</div>";
+  return body;
+}
+
+function detailScheduleHTML(d: TaskEdit, t: TaskRow): string {
+  let body =
+    '<div class="field"><label class="field-label" for="d-name">任务显示名</label>' +
+    `<input class="input" id="d-name" value="${d.name}" maxlength="64"></div>` +
+    '<div class="field"><label class="field-label" for="d-cron">Cron 表达式 (秒 分 时 日 月 周)</label>' +
+    `<input class="input mono" id="d-cron" value="${d.cron}">` +
     '<div class="field-desc">6 段：秒 分 时 日 月 周（按本机时区）；5 段等价于秒位补 0</div></div>';
   if (t.modeCap === "both") {
     body +=
       '<div class="field"><span class="field-label">运行模式</span><div class="segmented" id="d-mode-seg">' +
-      `<button class="seg-btn ${d.mode === "serve" ? "active" : ""}" data-dmode="serve" type="button">常驻 serve</button>` +
-      `<button class="seg-btn ${d.mode === "exec" ? "active" : ""}" data-dmode="exec" type="button">按次 exec</button></div></div>`;
+      `<button class="seg-btn${d.mode === "serve" ? " active" : ""}" data-dmode="serve" type="button">常驻 serve 模式</button>` +
+      `<button class="seg-btn${d.mode === "exec" ? " active" : ""}" data-dmode="exec" type="button">按次 exec 模式</button></div></div>`;
   }
-  body += '</div><div class="detail-section"><h3 class="section-kicker">运行参数</h3>';
-  if (t.params.length === 0) {
-    body += '<div class="muted">该任务未声明参数</div>';
-  } else {
-    t.params.forEach((p, idx) => {
-      const req = p.required ? " *" : "";
+  return body;
+}
+
+function detailParamsHTML(d: TaskEdit, t: TaskRow): string {
+  if (t.params.length === 0) return '<div class="console-empty-banner">该任务未声明任何运行参数</div>';
+  return t.params
+    .map((p, idx) => {
       const value = draftValue(d, p);
       let ctrl: string;
       if (p.type === "bool") {
-        ctrl = `<button class="switch ${value === "true" ? "on" : ""}" data-pbool="${idx}" type="button"></button>`;
+        ctrl = `<button class="switch${value === "true" ? " on" : ""}" data-pbool="${idx}" type="button" aria-label="切换 ${p.label}"></button>`;
       } else if (p.type === "select") {
         ctrl = `<select class="select" data-pidx="${idx}">${(p.options ?? [])
           .map((o) => `<option value="${o}"${o === value ? " selected" : ""}>${o}</option>`)
@@ -774,21 +1126,16 @@ function renderTaskDetail(): void {
         const revealed = state.detailReveal.has(p.key);
         const type = p.secret && !revealed ? "password" : "text";
         ctrl =
-          `<div class="field-row"><input class="input" style="flex:1" data-pidx="${idx}" type="${type}" value="${value}">` +
+          `<div class="field-row" style="flex-wrap:nowrap"><input class="input" style="flex:1" data-pidx="${idx}" type="${type}" value="${value}">` +
           (p.secret
             ? `<button class="btn btn-sm" data-preveal="${idx}" type="button">${revealed ? "隐藏" : "显示"}</button>`
             : "") +
           "</div>";
       }
-      body += `<div class="field"><label class="field-label">${p.label}${req}</label>${ctrl}</div>`;
-    });
-  }
-  body += "</div>";
-  $("detail-body").innerHTML = body;
-  $("detail-hint").textContent = state.detailError || (dirty ? "有未保存的更改" : "");
-  $("detail-hint").className = "hint" + (state.detailError ? " danger-text" : "");
-  $("btn-discard-detail").style.display = dirty ? "" : "none";
-  $<HTMLButtonElement>("btn-save-detail").disabled = !dirty;
+      const req = p.required ? ' <span class="danger-text">*</span>' : "";
+      return `<div class="field"><label class="field-label">${p.label}${req}</label>${ctrl}</div>`;
+    })
+    .join("");
 }
 
 function setConfirmBusy(busy: boolean): void {
@@ -930,10 +1277,10 @@ function renderServerDraft(): void {
   $("server-draft-list").innerHTML = state.serverDraft
     .map(
       (addr, idx) =>
-        '<div class="server-row">' +
-        `<input class="input mono" data-sidx="${idx}" value="${addr}">` +
-        `<button class="btn btn-sm" data-sup="${idx}" ${idx === 0 ? "disabled" : ""} type="button">上移</button>` +
-        `<button class="btn btn-sm" data-sdel="${idx}" ${state.serverDraft.length <= 1 ? "disabled" : ""} type="button">移除</button></div>`,
+        '<div class="server-draft-item">' +
+        `<input class="input mono" data-server-idx="${idx}" value="${escapeHTML(addr)}" style="flex:1">` +
+        `<button class="btn btn-xs" data-server-up="${idx}"${idx === 0 ? " disabled" : ""} type="button">↑</button>` +
+        `<button class="btn btn-xs btn-danger" data-server-del="${idx}"${state.serverDraft.length <= 1 ? " disabled" : ""} type="button">移除</button></div>`,
     )
     .join("");
 }
@@ -944,16 +1291,13 @@ function tickClock(): void {
   const hh = String(bj.getHours()).padStart(2, "0");
   const mm = String(bj.getMinutes()).padStart(2, "0");
   const ss = String(bj.getSeconds()).padStart(2, "0");
-  $("side-beijing").textContent = hh + ":" + mm + ":" + ss;
   const calibrated = new Date(bj.getTime() + (clockData ? clockData.offsetMs : 0));
-  $("kpi-beijing").textContent =
-    String(calibrated.getHours()).padStart(2, "0") +
-    ":" +
-    String(calibrated.getMinutes()).padStart(2, "0") +
-    ":" +
-    String(calibrated.getSeconds()).padStart(2, "0") +
-    "." +
-    String(calibrated.getMilliseconds()).padStart(3, "0");
+  const clockText = hh + ":" + mm + ":" + ss;
+  const msText = "." + String(calibrated.getMilliseconds()).padStart(3, "0");
+  $("side-live-time").textContent = clockText;
+  $("side-live-ms").textContent = msText;
+  $("hero-live-time").textContent = clockText;
+  $("hero-live-ms").textContent = msText;
 }
 
 function wireEvents(): void {
@@ -966,7 +1310,7 @@ function wireEvents(): void {
     state.search = (e.target as HTMLInputElement).value;
     renderTasks();
   });
-  $<HTMLSelectElement>("task-kind").addEventListener("change", (e) => {
+  $<HTMLSelectElement>("task-kind-select").addEventListener("change", (e) => {
     state.kind = (e.target as HTMLSelectElement).value;
     renderTasks();
   });
@@ -984,13 +1328,15 @@ function wireEvents(): void {
     state.kind = "all";
     state.status = "all";
     $<HTMLInputElement>("task-search").value = "";
-    $<HTMLSelectElement>("task-kind").value = "all";
+    $<HTMLSelectElement>("task-kind-select").value = "all";
     document
       .querySelectorAll<HTMLElement>("#task-status-seg .seg-btn")
       .forEach((x, i) => x.classList.toggle("active", i === 0));
     renderTasks();
   });
-  $("tasks-tbody").addEventListener("click", (e) => {
+  $("btn-view-matrix").addEventListener("click", () => setViewMode("matrix"));
+  $("btn-view-streamline").addEventListener("click", () => setViewMode("streamline"));
+  const handleTaskAction = (e: Event): void => {
     const target = e.target as HTMLElement;
     const actBtn = target.closest<HTMLElement>("[data-act]");
     if (actBtn) {
@@ -1008,10 +1354,28 @@ function wireEvents(): void {
         confirmDelete(id);
         return;
       }
+      if (act === "detail") {
+        void openTaskDetail(id);
+        return;
+      }
       const t = taskList.tasks.find((x) => x.id === id);
       if (!t) return;
       if (act === "toggle") {
-        void callOrReport("切换启用状态失败", () => Pulse.setEnabled(id, !t.enabled));
+        const next = !t.enabled;
+        actBtn.classList.toggle("on", next);
+        actBtn.setAttribute("aria-label", next ? "停用任务" : "启用任务");
+        pendingToggles.set(id, next);
+        void Pulse.setEnabled(id, next).then(
+          () => {
+            void refreshTasks().catch((err) => showErrorDialog("刷新任务列表失败", err));
+          },
+          (err) => {
+            pendingToggles.delete(id);
+            actBtn.classList.toggle("on", t.enabled);
+            actBtn.setAttribute("aria-label", t.enabled ? "停用任务" : "启用任务");
+            showErrorDialog("切换启用状态失败", err);
+          },
+        );
       }
       if (act === "run") {
         void callOrReport("运行任务失败", () => Pulse.runNow(id));
@@ -1021,8 +1385,18 @@ function wireEvents(): void {
       }
       return;
     }
-    const tr = target.closest<HTMLElement>("tr[data-id]");
-    if (tr?.dataset.id) void openTaskDetail(tr.dataset.id);
+    const card = target.closest<HTMLElement>("[data-task-id]");
+    if (card?.dataset.taskId) void openTaskDetail(card.dataset.taskId);
+  };
+  $("task-matrix-container").addEventListener("click", handleTaskAction);
+  $("task-streamline-container").addEventListener("click", handleTaskAction);
+
+  $("detail-tabs").addEventListener("click", (e) => {
+    const tab = (e.target as HTMLElement).closest<HTMLElement>(".m-tab");
+    const name = tab?.dataset.tab;
+    if (name !== "overview" && name !== "schedule" && name !== "params") return;
+    state.detailTab = name;
+    renderTaskDetail();
   });
 
   $("detail-body").addEventListener("input", (e) => {
@@ -1136,12 +1510,12 @@ function wireEvents(): void {
     void refreshLogRuns().catch((err) => showErrorDialog("加载运行记录失败", err));
   });
   $("log-run-list").addEventListener("click", (e) => {
-    const item = (e.target as HTMLElement).closest<HTMLElement>(".run-item");
+    const item = (e.target as HTMLElement).closest<HTMLElement>(".run-card-item");
     if (item?.dataset.run) {
       void selectLogRun(item.dataset.run).catch((err) => showErrorDialog("读取运行输出失败", err));
     }
   });
-  $<HTMLInputElement>("log-keyword").addEventListener("input", (e) => {
+  $<HTMLInputElement>("log-search-input").addEventListener("input", (e) => {
     state.logKeyword = (e.target as HTMLInputElement).value;
     renderLogs();
   });
@@ -1151,6 +1525,27 @@ function wireEvents(): void {
   });
   $<HTMLInputElement>("log-follow").addEventListener("change", (e) => {
     state.logFollow = (e.target as HTMLInputElement).checked;
+  });
+  $("btn-copy-logs").addEventListener("click", () => {
+    const run = logRuns.find((r) => r.id === state.logRunId);
+    if (!run) return;
+    const cleared = state.clearedRuns.has(run.id);
+    const output = logOutput && logOutput.runId === run.id ? logOutput : null;
+    const lines = output && !cleared ? output.lines : [];
+    const text = lines.map((l) => `[${l.ts}] [${l.stream}] ${l.text}`).join("\n");
+    const btn = $("btn-copy-logs");
+    const clipboard = navigator.clipboard;
+    if (!clipboard) {
+      showErrorDialog("复制日志失败", new Error("当前运行环境不支持剪贴板"));
+      return;
+    }
+    void clipboard.writeText(text).then(
+      () => {
+        btn.textContent = "已复制！";
+        window.setTimeout(() => (btn.textContent = "复制全部"), 1500);
+      },
+      (err) => showErrorDialog("复制日志失败", err),
+    );
   });
   $("btn-clear-logs").addEventListener("click", () => {
     const taskId = state.logTaskId;
@@ -1173,15 +1568,15 @@ function wireEvents(): void {
     );
   });
 
-  $("sample-chart").addEventListener("click", (e) => {
+  $("sample-chart-v2").addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
-    if (target.dataset.sample !== undefined) {
-      state.selectedSampleIdx = Number(target.dataset.sample);
+    if (target.dataset.sampleIdx !== undefined) {
+      state.selectedSampleIdx = Number(target.dataset.sampleIdx);
       renderSampleChart();
     }
   });
   if (typeof ResizeObserver !== "undefined") {
-    const chartSvg = $("sample-chart");
+    const chartSvg = $("sample-chart-v2");
     new ResizeObserver(() => {
       if (state.page !== "clock") return;
       const nextW = Math.round(chartSvg.getBoundingClientRect().width);
@@ -1204,13 +1599,13 @@ function wireEvents(): void {
   });
   $("server-draft-list").addEventListener("input", (e) => {
     const input = e.target as HTMLInputElement;
-    if (input.dataset.sidx === undefined) return;
-    state.serverDraft[Number(input.dataset.sidx)] = input.value;
+    if (input.dataset.serverIdx === undefined) return;
+    state.serverDraft[Number(input.dataset.serverIdx)] = input.value;
   });
   $("server-draft-list").addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
-    if (target.dataset.sup !== undefined) {
-      const i = Number(target.dataset.sup);
+    if (target.dataset.serverUp !== undefined) {
+      const i = Number(target.dataset.serverUp);
       const current = state.serverDraft[i];
       const previous = state.serverDraft[i - 1];
       if (current !== undefined && previous !== undefined) {
@@ -1219,10 +1614,18 @@ function wireEvents(): void {
         renderServerDraft();
       }
     }
-    if (target.dataset.sdel !== undefined && state.serverDraft.length > 1) {
-      state.serverDraft.splice(Number(target.dataset.sdel), 1);
+    if (target.dataset.serverDel !== undefined && state.serverDraft.length > 1) {
+      state.serverDraft.splice(Number(target.dataset.serverDel), 1);
       renderServerDraft();
     }
+  });
+  document.querySelectorAll<HTMLElement>(".preset-server-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const addr = chip.dataset.addr;
+      if (!addr) return;
+      state.serverDraft.push(addr);
+      renderServerDraft();
+    });
   });
   $("btn-add-server").addEventListener("click", () => {
     const value = $<HTMLInputElement>("server-new-input").value.trim();
@@ -1264,7 +1667,6 @@ function wireEvents(): void {
   $("btn-discard-settings").addEventListener("click", () => {
     if (!settingsView) return;
     settingsDraft = toSettingsInput(settingsView);
-    settingsConflict = false;
     renderSettings();
   });
   $("btn-save-settings").addEventListener("click", () => {
@@ -1331,6 +1733,6 @@ export function mountApp(root: HTMLElement): void {
   void refreshSettings().catch((err) => showErrorDialog("加载设置失败", err));
   window.setInterval(tickClock, 200);
   window.setInterval(() => {
-    if (state.page === "tasks") renderTasks();
+    if (state.page === "tasks") refreshTaskLive();
   }, 1000);
 }

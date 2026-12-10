@@ -32,11 +32,18 @@ export function fmtCountdown(sec: number): string {
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
-  return [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
+  if (h > 0) return h + "h " + m + "m 后";
+  if (m > 0) return m + "分 " + s + "秒后";
+  return s + " 秒后";
 }
 
-export function fmtSkew(v: number | null | undefined): string {
-  if (v === null || v === undefined) return '<span class="muted">—</span>';
-  const cls = Math.abs(v) > 5 ? "warn-text" : "";
-  return '<span class="mono num ' + cls + '">' + signed(v) + " ms</span>";
+export function escapeHTML(value: string): string {
+  const map: Record<string, string> = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "'": "&#39;",
+    '"': "&quot;",
+  };
+  return value.replace(/[&<>'"]/g, (ch) => map[ch] ?? ch);
 }
