@@ -1,5 +1,6 @@
 import type {
   ClockState,
+  LogLineView,
   ParamRow,
   ProbeInfo,
   RunOutput,
@@ -86,10 +87,19 @@ interface ConfirmSpec {
 const DETAIL_RUN_LIMIT = 3;
 const LOG_RUN_LIMIT = 50;
 const TRIGGER_RUN_LIMIT = 50;
+const LOG_WINDOW_BASE = 2000;
+const LOG_WINDOW_MAX = 20000;
+const LOG_POLL_MS = 800;
+const LOG_ROW_HEIGHT = 22;
+const LOG_RENDER_BUFFER = 8;
+const LOG_BOTTOM_SLACK = 24;
+const ERROR_DIALOG_WINDOW_MS = 3000;
 
 let settingsView: SettingsView | null = null;
 let settingsDraft: SettingsInput = { scanDir: "", retentionDays: 0, calibrateMinutes: 0, servers: [] };
 let pendingConfirm: ConfirmSpec | null = null;
+let errorDialogOpen = false;
+let errorDialogState: { title: string; message: string; count: number; at: number } | null = null;
 let lastChartWidth = 0;
 let taskList: TaskList = { tasks: [], runningCount: 0, syncing: false, paused: false };
 let listSeq = 0;
@@ -97,6 +107,29 @@ let clockData: ClockState | null = null;
 let triggerRuns: RunRow[] = [];
 let logRuns: RunRow[] = [];
 let logOutput: RunOutput | null = null;
+
+interface LogViewLine {
+  no: number;
+  ts: string;
+  stream: string;
+  text: string;
+}
+
+let logLines: LogLineView[] = [];
+let logView: LogViewLine[] = [];
+let logRowHeights: number[] = [];
+let logMeasuredHeights = new Map<number, number>();
+let logWindowLimit = LOG_WINDOW_BASE;
+let logEarlierExhausted = false;
+let logEarlierLoading = false;
+let logPollTimer: number | null = null;
+let logCopyResetTimer: number | null = null;
+let logFollowHeld = false;
+let logScrollQueued = false;
+let logRenderSig = "";
+let logSelectHTML = "";
+let logRunListHTML = "";
+let logRibbonHTML = "";
 
 interface TaskNodeEntry {
   node: HTMLElement;
@@ -147,6 +180,7 @@ async function callOrReport(title: string, run: () => Promise<void>): Promise<vo
 
 function switchPage(page: PageId): void {
   state.page = page;
+  if (page !== "logs") stopLogPoll();
   document.querySelectorAll<HTMLElement>(".nav-item").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.page === page);
   });
@@ -243,6 +277,7 @@ function taskBadge(t: TaskRow): { badge: string; dot: string; text: string } {
   if (t.status === "serve_abnormal") return { badge: "badge-err", dot: "err", text: t.statusText };
   if (t.status === "failed") return { badge: "badge-err", dot: "err", text: t.statusText };
   if (t.status === "skipped") return { badge: "badge-warn", dot: "warn", text: t.statusText };
+  if (t.status === "canceled") return { badge: "badge-muted", dot: "muted", text: t.statusText };
   if (!t.enabled) return { badge: "badge-muted", dot: "muted", text: "已停用" };
   if (t.status === "ok") return { badge: "badge-ok", dot: "ok", text: t.statusText };
   return { badge: "badge-muted", dot: "muted", text: t.statusText };
@@ -278,10 +313,10 @@ function kindEmblemIcon(kind: string): string {
 
 function runActionHTML(t: TaskRow, label: string, iconSize: number): string {
   if (t.running) {
-    return `<button class="btn btn-xs btn-danger" data-act="stop" data-id="${t.id}" data-field="run" type="button">停止</button>`;
+    return `<button class="btn btn-xs btn-danger" data-act="stop" data-id="${escapeHTML(t.id)}" data-field="run" type="button">停止</button>`;
   }
   return (
-    `<button class="btn btn-xs" data-act="run" data-id="${t.id}" data-field="run" type="button">` +
+    `<button class="btn btn-xs" data-act="run" data-id="${escapeHTML(t.id)}" data-field="run" type="button">` +
     zapIcon(iconSize) +
     `${label}</button>`
   );
@@ -289,27 +324,27 @@ function runActionHTML(t: TaskRow, label: string, iconSize: number): string {
 
 function toggleSwitchHTML(t: TaskRow): string {
   const label = t.enabled ? "停用任务" : "启用任务";
-  return `<button class="switch${t.enabled ? " on" : ""}" data-act="toggle" data-id="${t.id}" data-field="switch" type="button" aria-label="${label}"></button>`;
+  return `<button class="switch${t.enabled ? " on" : ""}" data-act="toggle" data-id="${escapeHTML(t.id)}" data-field="switch" type="button" aria-label="${label}"></button>`;
 }
 
 function taskCardHTML(t: TaskRow): string {
   const status = taskBadge(t);
-  const nextText = t.enabled && t.nextAtMs > 0 ? "下次 " + t.next : "—";
+  const nextText = t.enabled && t.nextAtMs > 0 ? "下次 " + escapeHTML(t.next) : "—";
   const countdown = t.enabled ? (t.nextAtMs > 0 ? fmtCountdown(remainingSec(t)) : "—") : "调度已暂停";
   return (
-    `<div class="task-card kind-${t.kind}${t.running ? " is-running" : ""}${t.enabled ? "" : " is-disabled"}" data-task-id="${t.id}">` +
+    `<div class="task-card kind-${t.kind}${t.running ? " is-running" : ""}${t.enabled ? "" : " is-disabled"}" data-task-id="${escapeHTML(t.id)}">` +
     '<div class="task-card-top"><div class="task-card-primary">' +
     `<div class="task-kind-emblem ${t.kind}">${kindEmblemIcon(t.kind)}` +
     `<span class="task-status-indicator"><span class="status-dot ${status.dot}"></span></span></div>` +
     '<div class="task-heading">' +
-    `<div class="task-card-title" title="${t.name}">${t.name}</div>` +
+    `<div class="task-card-title" title="${escapeHTML(t.name)}">${escapeHTML(t.name)}</div>` +
     '<div class="task-tags-row">' +
     `<span class="kind-tag ${t.kind}">${t.kind}</span><span class="mode-tag">${t.mode}</span>` +
-    `<span class="badge ${status.badge}" data-field="badge"><span class="status-dot ${status.dot}"></span><span data-field="badge-text">${status.text}</span></span>` +
+    `<span class="badge ${status.badge}" data-field="badge"><span class="status-dot ${status.dot}"></span><span data-field="badge-text">${escapeHTML(status.text)}</span></span>` +
     '</div></div></div><div class="task-card-switch">' +
     toggleSwitchHTML(t) +
     '</div></div><div class="task-cadence-block"><div class="cadence-row">' +
-    `<span class="cron-pill" title="原始 Cron: ${t.cron}">` +
+    `<span class="cron-pill" title="原始 Cron: ${escapeHTML(t.cron)}">` +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>' +
     `<span class="cadence-text" data-field="next">${nextText}</span></span>` +
     `<span class="next-tick-badge${t.enabled ? "" : " disabled"}" data-field="countdown">${countdown}</span>` +
@@ -317,11 +352,11 @@ function taskCardHTML(t: TaskRow): string {
     `<div class="metric-cell"><span class="metric-label">最近对齐偏差</span><div class="metric-val" data-field="skew">${precisionPill(t.skewMs)}</div></div>` +
     `<div class="metric-cell end"><span class="metric-label">最近执行耗时</span><div class="metric-val" data-field="duration">${t.duration}</div></div>` +
     '</div></div><div class="task-card-foot">' +
-    `<span class="task-path" title="${t.path}">${t.path}</span>` +
+    `<span class="task-path" title="${escapeHTML(t.path)}">${escapeHTML(t.path)}</span>` +
     '<div class="task-foot-actions">' +
     runActionHTML(t, "立即运行", 12) +
-    `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${t.id}" type="button">日志</button>` +
-    `<button class="btn btn-xs btn-ghost" data-act="detail" data-id="${t.id}" type="button">配置</button>` +
+    `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${escapeHTML(t.id)}" type="button">日志</button>` +
+    `<button class="btn btn-xs btn-ghost" data-act="detail" data-id="${escapeHTML(t.id)}" type="button">配置</button>` +
     "</div></div></div>"
   );
 }
@@ -335,20 +370,20 @@ const STREAMLINE_HEAD =
 function taskStreamlineHTML(t: TaskRow): string {
   const status = taskBadge(t);
   return (
-    `<div class="streamline-row${t.running ? " is-running" : ""}" data-task-id="${t.id}">` +
+    `<div class="streamline-row${t.running ? " is-running" : ""}" data-task-id="${escapeHTML(t.id)}">` +
     `<span class="status-dot ${status.dot}"></span>` +
-    `<div style="min-width:0"><div class="sl-name" title="${t.name}">${t.name}</div>` +
-    `<div class="sl-path" title="${t.path}">${t.path}</div></div>` +
+    `<div style="min-width:0"><div class="sl-name" title="${escapeHTML(t.name)}">${escapeHTML(t.name)}</div>` +
+    `<div class="sl-path" title="${escapeHTML(t.path)}">${escapeHTML(t.path)}</div></div>` +
     `<div class="sl-tags"><span class="kind-tag ${t.kind}">${t.kind}</span><span class="mode-tag">${t.mode}</span></div>` +
-    `<div class="sl-cell" title="${t.cron}">${t.cron}</div>` +
-    `<div class="sl-next${t.enabled ? "" : " off"}" data-field="next">${t.enabled ? t.next : "已停用"}</div>` +
+    `<div class="sl-cell" title="${escapeHTML(t.cron)}">${escapeHTML(t.cron)}</div>` +
+    `<div class="sl-next${t.enabled ? "" : " off"}" data-field="next">${t.enabled ? escapeHTML(t.next) : "已停用"}</div>` +
     `<div data-field="skew">${precisionPill(t.skewMs)}</div>` +
     `<div class="sl-dur" data-field="duration">${t.duration}</div>` +
     `<div class="sl-switch">${toggleSwitchHTML(t)}</div>` +
     '<div class="sl-actions">' +
     runActionHTML(t, "运行", 11) +
-    `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${t.id}" type="button">日志</button>` +
-    `<button class="btn btn-xs btn-ghost" data-act="del" data-id="${t.id}" type="button">删除</button>` +
+    `<button class="btn btn-xs btn-accent-soft" data-act="logs" data-id="${escapeHTML(t.id)}" type="button">日志</button>` +
+    `<button class="btn btn-xs btn-ghost" data-act="del" data-id="${escapeHTML(t.id)}" type="button">删除</button>` +
     "</div></div>"
   );
 }
@@ -506,16 +541,22 @@ async function loadLogOutput(): Promise<void> {
   const runId = state.logRunId;
   if (!runId) {
     logOutput = null;
+    resetLogWindow();
     return;
   }
-  const out = await Pulse.runOutput(taskId, runId);
-  if (state.logTaskId === taskId && state.logRunId === runId) logOutput = out;
+  const out = await Pulse.runOutputWindow(taskId, runId, logWindowLimit);
+  if (state.logTaskId === taskId && state.logRunId === runId) adoptLogOutput(out, false);
 }
 
 async function selectLogRun(runId: string): Promise<void> {
-  state.logRunId = runId;
+  if (state.logRunId !== runId) {
+    state.logRunId = runId;
+    logOutput = null;
+    resetLogWindow();
+  }
   await loadLogOutput();
   renderLogs();
+  scheduleLogPoll();
 }
 
 async function refreshLogRuns(): Promise<void> {
@@ -527,37 +568,316 @@ async function refreshLogRuns(): Promise<void> {
   if (!taskId) {
     logRuns = [];
     logOutput = null;
+    resetLogWindow();
     renderLogs();
+    stopLogPoll();
     return;
   }
   const runs = await Pulse.listRuns(taskId, LOG_RUN_LIMIT);
   if (state.logTaskId !== taskId) return;
   logRuns = runs;
-  if (!logRuns.some((r) => r.id === state.logRunId)) state.logRunId = logRuns[0]?.id ?? "";
+  if (!logRuns.some((r) => r.id === state.logRunId)) {
+    state.logRunId = logRuns[0]?.id ?? "";
+    logOutput = null;
+    resetLogWindow();
+  }
   await loadLogOutput();
   if (state.logTaskId !== taskId) return;
   renderLogs();
+  scheduleLogPoll();
+}
+
+function resetLogWindow(): void {
+  logLines = [];
+  logView = [];
+  logRowHeights = [];
+  logMeasuredHeights.clear();
+  logWindowLimit = LOG_WINDOW_BASE;
+  logEarlierExhausted = false;
+  logFollowHeld = false;
+  logRenderSig = "";
+}
+
+function logHeightAt(index: number): number {
+  const h = logRowHeights[index];
+  return h !== undefined && h > 0 ? h : LOG_ROW_HEIGHT;
+}
+
+function logOffsets(): number[] {
+  const n = logView.length;
+  const offs: number[] = new Array(n + 1).fill(0);
+  for (let i = 0; i < n; i += 1) offs[i + 1] = (offs[i] ?? 0) + logHeightAt(i);
+  return offs;
+}
+
+function logIndexAt(offs: number[], y: number): number {
+  const n = logView.length;
+  if (n === 0) return 0;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if ((offs[mid] ?? 0) <= y) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
+}
+
+function rebuildLogView(): void {
+  const kw = state.logKeyword.trim().toLowerCase();
+  const base = logOutput ? logOutput.dropped : 0;
+  const view: LogViewLine[] = [];
+  const heights: number[] = [];
+  logLines.forEach((line, idx) => {
+    if (state.logOnlyErr && line.stream !== "err") return;
+    if (kw && !line.text.toLowerCase().includes(kw)) return;
+    const no = base + idx + 1;
+    view.push({ no, ts: line.ts, stream: line.stream, text: line.text });
+    heights.push(logMeasuredHeights.get(no) ?? 0);
+  });
+  logView = view;
+  logRowHeights = heights;
+}
+
+function logWindowShrank(previous: RunOutput, next: RunOutput): boolean {
+  return next.lines.length < previous.lines.length || next.dropped < previous.dropped;
+}
+
+function mergeLogLines(previous: RunOutput, next: RunOutput, current: LogLineView[]): LogLineView[] {
+  const shift = next.dropped - previous.dropped;
+  if (current.length !== previous.lines.length) return next.lines.slice();
+  if (shift < 0 || shift > current.length) return next.lines.slice();
+  if (shift === 0 && current.length === next.lines.length) return current;
+  return current.slice(shift).concat(next.lines.slice(current.length - shift));
+}
+
+function adoptLogOutput(data: RunOutput, wholesale: boolean): void {
+  const previous = logOutput;
+  if (previous === null || previous.runId !== data.runId) {
+    logLines = data.lines.slice();
+    logMeasuredHeights.clear();
+    logOutput = data;
+    return;
+  }
+  const replaceWindow = wholesale || logWindowShrank(previous, data);
+  logLines = replaceWindow ? data.lines.slice() : mergeLogLines(previous, data, logLines);
+  if (replaceWindow) logMeasuredHeights.clear();
+  if (previous.active && !data.active) logEarlierExhausted = false;
+  logOutput = data;
+}
+
+function logEmptyMessage(): string {
+  const run = logRuns.find((r) => r.id === state.logRunId);
+  if (run !== undefined && state.clearedRuns.has(run.id)) return "本次运行日志已清空";
+  return logLines.length ? "无匹配日志行输出" : "这次运行还没有输出";
+}
+
+function copyLogLabel(): string {
+  const run = logRuns.find((r) => r.id === state.logRunId);
+  const output = run && logOutput && logOutput.runId === run.id ? logOutput : null;
+  return output && output.dropped > 0 ? "复制当前窗口" : "复制全部";
+}
+
+function stopLogPoll(): void {
+  if (logPollTimer !== null) {
+    window.clearTimeout(logPollTimer);
+    logPollTimer = null;
+  }
+}
+
+function logRunActive(): boolean {
+  return logRuns.some((r) => r.id === state.logRunId && r.active) || (logOutput !== null && logOutput.active);
+}
+
+function scheduleLogPoll(): void {
+  stopLogPoll();
+  if (state.page !== "logs" || !state.logRunId || !logRunActive()) return;
+  logPollTimer = window.setTimeout(() => {
+    void pollLogOutput();
+  }, LOG_POLL_MS);
+}
+
+async function pollLogOutput(): Promise<void> {
+  logPollTimer = null;
+  const taskId = state.logTaskId;
+  const runId = state.logRunId;
+  if (!runId || state.page !== "logs") return;
+  let finished = false;
+  try {
+    const data = await Pulse.runOutputWindow(taskId, runId, logWindowLimit);
+    if (state.logTaskId !== taskId || state.logRunId !== runId || state.page !== "logs") return;
+    adoptLogOutput(data, false);
+    finished = !data.active;
+    renderLogs();
+  } catch (err) {
+    showErrorDialog("刷新运行输出失败", err);
+  }
+  if (finished) {
+    await refreshLogRuns().catch((err) => showErrorDialog("刷新运行记录失败", err));
+    return;
+  }
+  scheduleLogPoll();
+}
+
+function anchorLogTo(no: number): void {
+  let lo = 0;
+  let hi = logView.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const line = logView[mid];
+    if (!line) break;
+    if (line.no === no) {
+      found = mid;
+      break;
+    }
+    if (line.no < no) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  if (found < 0) return;
+  $("terminal-body").scrollTop = logOffsets()[found] ?? 0;
+  renderLogWindow(logEmptyMessage());
+}
+
+async function loadEarlierLogs(): Promise<void> {
+  const output = logOutput;
+  const taskId = state.logTaskId;
+  const runId = state.logRunId;
+  if (logEarlierLoading || logEarlierExhausted || !runId || !output) return;
+  if (output.dropped <= 0 || logWindowLimit >= LOG_WINDOW_MAX) return;
+  const next = Math.min(LOG_WINDOW_MAX, Math.max(logWindowLimit * 2, LOG_WINDOW_BASE * 2));
+  const body = $("terminal-body");
+  const anchor = logView[logIndexAt(logOffsets(), body.scrollTop)];
+  logEarlierLoading = true;
+  try {
+    const data = await Pulse.runOutputWindow(taskId, runId, next);
+    if (state.logTaskId !== taskId || state.logRunId !== runId) return;
+    const grew = data.lines.length > logLines.length;
+    logWindowLimit = next;
+    adoptLogOutput(data, true);
+    logEarlierExhausted = !grew;
+    renderLogs();
+    if (anchor) anchorLogTo(anchor.no);
+  } catch (err) {
+    logEarlierExhausted = true;
+    showErrorDialog("加载更早的日志失败", err);
+  } finally {
+    logEarlierLoading = false;
+  }
+}
+
+function onLogScroll(): void {
+  if (state.page !== "logs") return;
+  const body = $("terminal-body");
+  logFollowHeld = body.scrollHeight - body.scrollTop - body.clientHeight > LOG_BOTTOM_SLACK;
+  if (logScrollQueued) return;
+  logScrollQueued = true;
+  window.requestAnimationFrame(() => {
+    logScrollQueued = false;
+    if (state.page !== "logs") return;
+    renderLogWindow(logEmptyMessage());
+    if (body.scrollTop <= 0) void loadEarlierLogs();
+  });
+}
+
+function renderLogWindow(emptyMessage: string): void {
+  const body = $("terminal-body");
+  const total = logView.length;
+  if (total === 0) {
+    const sig = "empty:" + emptyMessage;
+    if (logRenderSig !== sig) {
+      body.innerHTML = '<div class="console-empty-banner">' + escapeHTML(emptyMessage) + "</div>";
+      logRenderSig = sig;
+    }
+    return;
+  }
+  const viewH = body.clientHeight > 0 ? body.clientHeight : 360;
+  const follow = state.logFollow && !logFollowHeld;
+  const offs = logOffsets();
+  const totalH = offs[total] ?? 0;
+  let start: number;
+  let end: number;
+  if (follow) {
+    end = total;
+    let acc = 0;
+    start = total;
+    while (start > 0 && acc < viewH) {
+      start -= 1;
+      acc += logHeightAt(start);
+    }
+    start = Math.max(0, start - LOG_RENDER_BUFFER);
+  } else {
+    const scroll = Math.min(Math.max(body.scrollTop, 0), Math.max(0, totalH - viewH));
+    start = Math.max(0, logIndexAt(offs, scroll) - LOG_RENDER_BUFFER);
+    end = Math.min(total, logIndexAt(offs, scroll + viewH) + 1 + LOG_RENDER_BUFFER);
+  }
+  const firstLine = logView[start];
+  const lastLine = logView[end - 1];
+  const sig = start + ":" + end + ":" + (firstLine ? firstLine.no : 0) + ":" + (lastLine ? lastLine.no : 0);
+  if (sig !== logRenderSig) {
+    const rows: string[] = [];
+    for (let i = start; i < end; i += 1) {
+      const line = logView[i];
+      if (!line) continue;
+      rows.push(
+        `<div class="console-row${line.stream === "err" ? " err" : ""}">` +
+          `<span class="c-no">${line.no}</span>` +
+          `<span class="c-ts">${escapeHTML(line.ts)}</span>` +
+          `<span class="c-stream">${escapeHTML(line.stream)}</span>` +
+          `<span class="c-content">${escapeHTML(line.text)}</span></div>`,
+      );
+    }
+    const before = body.scrollTop;
+    body.innerHTML =
+      '<div data-log-pad="top" style="height:' + (offs[start] ?? 0).toFixed(1) + 'px"></div>' +
+      rows.join("") +
+      '<div data-log-pad="bottom" style="height:' + Math.max(0, totalH - (offs[end] ?? 0)).toFixed(1) + 'px"></div>';
+    logRenderSig = sig;
+    let remeasured = false;
+    body.querySelectorAll<HTMLElement>(".console-row").forEach((el, k) => {
+      const idx = start + k;
+      const height = el.offsetHeight;
+      if (height > 0 && logRowHeights[idx] !== height) {
+        logRowHeights[idx] = height;
+        const line = logView[idx];
+        if (line) logMeasuredHeights.set(line.no, height);
+        remeasured = true;
+      }
+    });
+    if (remeasured) {
+      const next = logOffsets();
+      const topPad = body.querySelector<HTMLElement>('[data-log-pad="top"]');
+      const bottomPad = body.querySelector<HTMLElement>('[data-log-pad="bottom"]');
+      if (topPad) topPad.style.height = (next[start] ?? 0).toFixed(1) + "px";
+      if (bottomPad) bottomPad.style.height = Math.max(0, (next[total] ?? 0) - (next[end] ?? 0)).toFixed(1) + "px";
+      if (!follow) body.scrollTop = before + (next[start] ?? 0) - (offs[start] ?? 0);
+    }
+  }
+  if (follow) body.scrollTop = body.scrollHeight;
 }
 
 function renderLogs(): void {
-  const select = $<HTMLSelectElement>("log-task-select");
-  select.innerHTML = taskList.tasks
+  rebuildLogView();
+  const selectHTML = taskList.tasks
     .map(
       (t) =>
-        `<option value="${t.id}"${t.id === state.logTaskId ? " selected" : ""}>${escapeHTML(t.name)} (${t.kind})</option>`,
+        `<option value="${escapeHTML(t.id)}"${t.id === state.logTaskId ? " selected" : ""}>${escapeHTML(t.name)} (${escapeHTML(t.kind)})</option>`,
     )
     .join("");
-  const taskRuns = logRuns;
-  $("log-run-list").innerHTML = taskRuns.length
-    ? taskRuns
+  if (selectHTML !== logSelectHTML) {
+    $<HTMLSelectElement>("log-task-select").innerHTML = selectHTML;
+    logSelectHTML = selectHTML;
+  }
+  const runListHTML = logRuns.length
+    ? logRuns
         .map((r) => {
           const meta = (r.manual ? "手动触发" : "定时脉冲") + " · " + r.duration;
           const skew =
             r.skew === null ? "" : `<span class="run-skew-tag accent-text">Δ ${signed(r.skew)}ms</span>`;
           return (
-            `<div class="run-card-item${r.id === state.logRunId ? " active" : ""}" data-run="${r.id}">` +
-            `<div class="run-item-top"><span class="run-timestamp">${r.time}</span>${badgeHTML(r.status)}</div>` +
-            `<div class="run-item-meta"><span class="mode-tag">${r.mode}</span>` +
+            `<div class="run-card-item${r.id === state.logRunId ? " active" : ""}" data-run="${escapeHTML(r.id)}">` +
+            `<div class="run-item-top"><span class="run-timestamp">${escapeHTML(r.time)}</span>${badgeHTML(r.status)}</div>` +
+            `<div class="run-item-meta"><span class="mode-tag">${escapeHTML(r.mode)}</span>` +
             `<span class="muted num">${meta}</span>${skew}</div></div>`
           );
         })
@@ -565,50 +885,42 @@ function renderLogs(): void {
     : '<div class="console-empty-banner">' +
       (taskList.tasks.length ? "该任务暂无历史运行记录" : "还没有任务") +
       "</div>";
+  if (runListHTML !== logRunListHTML) {
+    $("log-run-list").innerHTML = runListHTML;
+    logRunListHTML = runListHTML;
+  }
 
-  const run = taskRuns.find((r) => r.id === state.logRunId);
+  const run = logRuns.find((r) => r.id === state.logRunId);
   $("terminal-run-id").textContent = run ? run.id : "—";
   $("log-active-hint").style.display = run && run.active ? "" : "none";
-  const cleared = run !== undefined && state.clearedRuns.has(run.id);
   const output = run && logOutput && logOutput.runId === run.id ? logOutput : null;
-  const rawLines: RunOutput["lines"] = output && !cleared ? output.lines : [];
-  const kw = state.logKeyword.trim().toLowerCase();
-  const visible = rawLines
-    .map((l, idx) => ({ no: idx + 1, ...l }))
-    .filter((l) => {
-      if (state.logOnlyErr && l.stream !== "err") return false;
-      if (kw && !l.text.toLowerCase().includes(kw)) return false;
-      return true;
-    });
-  $<HTMLButtonElement>("btn-copy-logs").disabled = visible.length === 0;
-  $<HTMLButtonElement>("btn-clear-logs").disabled = !run || run.active || rawLines.length === 0;
-
-  $("log-telemetry-ribbon").innerHTML = run
-    ? `<span class="telemetry-chip">运行模式: <span class="val">${run.mode}</span></span>` +
-      `<span class="telemetry-chip">开始时刻: <span class="val num">${run.time}</span></span>` +
-      `<span class="telemetry-chip">耗时: <span class="val num">${run.duration}</span></span>` +
-      `<span class="telemetry-chip">退出码: <span class="val num">${run.code}</span></span>` +
-      `<span class="telemetry-chip">面板偏差: <span class="val num accent-text">${run.skew === null ? "手动触发" : signed(run.skew) + " ms"}</span></span>` +
-      `<span class="telemetry-chip">任务自报: <span class="val num ok-text">${run.taskSkew === null ? "—" : signed(run.taskSkew) + " ms"}</span></span>`
-    : "";
-
-  const bodyEl = $("terminal-body");
-  if (visible.length === 0) {
-    const msg = cleared ? "本次运行日志已清空" : rawLines.length ? "无匹配日志行输出" : "这次运行还没有输出";
-    bodyEl.innerHTML = '<div class="console-empty-banner">' + msg + "</div>";
-    return;
+  if (!output && logLines.length > 0) {
+    logLines = [];
+    rebuildLogView();
   }
-  bodyEl.innerHTML = visible
-    .map(
-      (l) =>
-        `<div class="console-row ${l.stream === "err" ? "err" : ""}">` +
-        `<span class="c-no">${l.no}</span>` +
-        `<span class="c-ts">${l.ts}</span>` +
-        `<span class="c-stream">${l.stream}</span>` +
-        `<span class="c-content">${escapeHTML(l.text)}</span></div>`,
-    )
-    .join("");
-  if (state.logFollow) bodyEl.scrollTop = bodyEl.scrollHeight;
+  const copyBtn = $<HTMLButtonElement>("btn-copy-logs");
+  copyBtn.disabled = logView.length === 0;
+  if (logCopyResetTimer === null) copyBtn.textContent = copyLogLabel();
+  $<HTMLButtonElement>("btn-clear-logs").disabled = !run || run.active || logLines.length === 0;
+
+  const ribbon =
+    (run
+      ? `<span class="telemetry-chip">运行模式: <span class="val">${escapeHTML(run.mode)}</span></span>` +
+        `<span class="telemetry-chip">开始时刻: <span class="val num">${escapeHTML(run.time)}</span></span>` +
+        `<span class="telemetry-chip">耗时: <span class="val num">${run.duration}</span></span>` +
+        `<span class="telemetry-chip">退出码: <span class="val num">${escapeHTML(run.code)}</span></span>` +
+        `<span class="telemetry-chip">面板偏差: <span class="val num accent-text">${run.skew === null ? "手动触发" : signed(run.skew) + " ms"}</span></span>` +
+        `<span class="telemetry-chip">任务自报: <span class="val num ok-text">${run.taskSkew === null ? "—" : signed(run.taskSkew) + " ms"}</span></span>`
+      : "") +
+    (output && output.dropped > 0
+      ? `<span class="telemetry-chip">日志窗口: <span class="val num">最近 ${output.limit} 行</span>，已省略 <span class="val num">${output.dropped}</span> 行</span>`
+      : "");
+  if (ribbon !== logRibbonHTML) {
+    $("log-telemetry-ribbon").innerHTML = ribbon;
+    logRibbonHTML = ribbon;
+  }
+
+  renderLogWindow(logEmptyMessage());
 }
 
 function fmtMs(v: number | undefined): string {
@@ -734,7 +1046,7 @@ function renderTriggerFeed(): void {
       return (
         '<div class="trigger-feed-item">' +
         `<div style="font-weight:600;color:var(--kumo-ink-strong)" title="${escapeHTML(name)}">${escapeHTML(name)}</div>` +
-        `<div><span class="mode-tag">${r.mode}</span></div>` +
+        `<div><span class="mode-tag">${escapeHTML(r.mode)}</span></div>` +
         `<div class="mono num muted">${fmtTarget(r.scheduledMs)}</div>` +
         `<div class="mono num" style="font-weight:600;color:${grade === "micro" ? "var(--kumo-ok)" : "var(--kumo-warn)"}">${signed(r.skew)} ms</div>` +
         `<div class="mono num muted">${r.taskSkew === null ? "—" : signed(r.taskSkew) + " ms"}</div>` +
@@ -1080,9 +1392,9 @@ function detailOverviewHTML(t: TaskRow): string {
     `<div class="obs-cell"><span class="obs-k">运行模式</span><span class="obs-v mono">${t.mode}</span></div>` +
     `<div class="obs-cell"><span class="obs-k">最近执行耗时</span><span class="obs-v mono num">${t.duration}</span></div>` +
     (t.serveState
-      ? `<div class="obs-cell full"><span class="obs-k">serve 状态</span><span class="obs-v mono">${t.serveState}</span></div>`
+      ? `<div class="obs-cell full"><span class="obs-k">serve 状态</span><span class="obs-v mono">${escapeHTML(t.serveState)}</span></div>`
       : "") +
-    `<div class="obs-cell full"><span class="obs-k">任务文件路径</span><span class="obs-v mono">${t.path}</span></div></div>`;
+    `<div class="obs-cell full"><span class="obs-k">任务文件路径</span><span class="obs-v mono">${escapeHTML(t.path)}</span></div></div>`;
   const recent = state.detailRuns.slice(0, 3);
   body += '<div class="detail-section"><h3 class="section-kicker">近期执行历史</h3>';
   body +=
@@ -1094,7 +1406,7 @@ function detailOverviewHTML(t: TaskRow): string {
               `<div class="mini-run-row"><span class="mono num">${r.time}</span>${badgeHTML(r.status)}` +
               `<span class="mono num muted">${r.duration}</span>` +
               `<span class="mono num accent-text" style="margin-left:auto">${r.skew === null ? "手动触发" : "Δ " + signed(r.skew) + " ms"}</span>` +
-              `<button class="btn btn-xs btn-accent-soft" data-jump-run="${r.id}" type="button">输出</button></div>`,
+              `<button class="btn btn-xs btn-accent-soft" data-jump-run="${escapeHTML(r.id)}" type="button">输出</button></div>`,
           )
           .join("") +
         "</div>"
@@ -1106,10 +1418,10 @@ function detailOverviewHTML(t: TaskRow): string {
 function detailScheduleHTML(d: TaskEdit, t: TaskRow): string {
   let body =
     '<div class="field"><label class="field-label" for="d-name">任务显示名</label>' +
-    `<input class="input" id="d-name" value="${d.name}" maxlength="64"></div>` +
+    `<input class="input" id="d-name" value="${escapeHTML(d.name)}" maxlength="64"></div>` +
     '<div class="field"><label class="field-label" for="d-cron">Cron 表达式 (秒 分 时 日 月 周)</label>' +
-    `<input class="input mono" id="d-cron" value="${d.cron}">` +
-    '<div class="field-desc">6 段：秒 分 时 日 月 周（按本机时区）；5 段等价于秒位补 0</div></div>';
+    `<input class="input mono" id="d-cron" value="${escapeHTML(d.cron)}">` +
+    '<div class="field-desc">6 段：秒 分 时 日 月 周（按本机时区）；5 段等价于秒位补 0；留空 = 使用任务声明值</div></div>';
   if (t.modeCap === "both") {
     body +=
       '<div class="field"><span class="field-label">运行模式</span><div class="segmented" id="d-mode-seg">' +
@@ -1126,23 +1438,23 @@ function detailParamsHTML(d: TaskEdit, t: TaskRow): string {
       const value = draftValue(d, p);
       let ctrl: string;
       if (p.type === "bool") {
-        ctrl = `<button class="switch${value === "true" ? " on" : ""}" data-pbool="${idx}" type="button" aria-label="切换 ${p.label}"></button>`;
+        ctrl = `<button class="switch${value === "true" ? " on" : ""}" data-pbool="${idx}" type="button" aria-label="切换 ${escapeHTML(p.label)}"></button>`;
       } else if (p.type === "select") {
         ctrl = `<select class="select" data-pidx="${idx}">${(p.options ?? [])
-          .map((o) => `<option value="${o}"${o === value ? " selected" : ""}>${o}</option>`)
+          .map((o) => `<option value="${escapeHTML(o)}"${o === value ? " selected" : ""}>${escapeHTML(o)}</option>`)
           .join("")}</select>`;
       } else {
         const revealed = state.detailReveal.has(p.key);
         const type = p.secret && !revealed ? "password" : "text";
         ctrl =
-          `<div class="field-row" style="flex-wrap:nowrap"><input class="input" style="flex:1" data-pidx="${idx}" type="${type}" value="${value}">` +
+          `<div class="field-row" style="flex-wrap:nowrap"><input class="input" style="flex:1" data-pidx="${idx}" type="${type}" value="${escapeHTML(value)}">` +
           (p.secret
             ? `<button class="btn btn-sm" data-preveal="${idx}" type="button">${revealed ? "隐藏" : "显示"}</button>`
             : "") +
           "</div>";
       }
       const req = p.required ? ' <span class="danger-text">*</span>' : "";
-      return `<div class="field"><label class="field-label">${p.label}${req}</label>${ctrl}</div>`;
+      return `<div class="field"><label class="field-label">${escapeHTML(p.label)}${req}</label>${ctrl}</div>`;
     })
     .join("");
 }
@@ -1164,6 +1476,7 @@ function openConfirm(
   busyLabel?: string,
   failureTitle?: string,
 ): void {
+  errorDialogOpen = false;
   pendingConfirm = { title, message: msg, okLabel, busyLabel, failureTitle, onOk };
   $("confirm-title").textContent = title;
   $("confirm-msg").textContent = msg;
@@ -1173,8 +1486,30 @@ function openConfirm(
   $("modal-confirm").classList.add("open");
 }
 
+function errorDialogMessage(spec: { message: string; count: number }): string {
+  return spec.count > 1 ? spec.message + "（同类错误已合并显示，共 " + spec.count + " 次）" : spec.message;
+}
+
 function showErrorDialog(title: string, err: unknown): void {
-  openConfirm(title, errorText(err), "关闭", () => {});
+  const message = errorText(err);
+  const now = Date.now();
+  const shown = errorDialogState;
+  if (
+    errorDialogOpen &&
+    shown !== null &&
+    shown.title === title &&
+    shown.message === message &&
+    now - shown.at < ERROR_DIALOG_WINDOW_MS
+  ) {
+    shown.count += 1;
+    shown.at = now;
+    $("confirm-msg").textContent = errorDialogMessage(shown);
+    return;
+  }
+  const spec = { title, message, count: 1, at: now };
+  errorDialogState = spec;
+  openConfirm(title, errorDialogMessage(spec), "关闭", () => {});
+  errorDialogOpen = true;
   $("btn-confirm-cancel").style.display = "none";
 }
 
@@ -1214,7 +1549,7 @@ async function saveTaskDetail(): Promise<void> {
     await Pulse.saveTask({
       id: d.id,
       name: d.name.trim() || t.name,
-      cron: d.cron.trim() || t.cron,
+      cron: d.cron.trim(),
       mode: d.mode,
       values: { ...d.values },
     });
@@ -1534,7 +1869,10 @@ function wireEvents(): void {
   });
   $<HTMLInputElement>("log-follow").addEventListener("change", (e) => {
     state.logFollow = (e.target as HTMLInputElement).checked;
+    logFollowHeld = false;
+    renderLogWindow(logEmptyMessage());
   });
+  $("terminal-body").addEventListener("scroll", onLogScroll);
   $("btn-copy-logs").addEventListener("click", () => {
     const run = logRuns.find((r) => r.id === state.logRunId);
     if (!run) return;
@@ -1542,7 +1880,7 @@ function wireEvents(): void {
     const output = logOutput && logOutput.runId === run.id ? logOutput : null;
     const lines = output && !cleared ? output.lines : [];
     const text = lines.map((l) => `[${l.ts}] [${l.stream}] ${l.text}`).join("\n");
-    const btn = $("btn-copy-logs");
+    const btn = $<HTMLButtonElement>("btn-copy-logs");
     const clipboard = navigator.clipboard;
     if (!clipboard) {
       showErrorDialog("复制日志失败", new Error("当前运行环境不支持剪贴板"));
@@ -1551,7 +1889,11 @@ function wireEvents(): void {
     void clipboard.writeText(text).then(
       () => {
         btn.textContent = "已复制！";
-        window.setTimeout(() => (btn.textContent = "复制全部"), 1500);
+        if (logCopyResetTimer !== null) window.clearTimeout(logCopyResetTimer);
+        logCopyResetTimer = window.setTimeout(() => {
+          logCopyResetTimer = null;
+          btn.textContent = copyLogLabel();
+        }, 1500);
       },
       (err) => showErrorDialog("复制日志失败", err),
     );
@@ -1697,10 +2039,12 @@ function wireEvents(): void {
 
   $("btn-confirm-cancel").addEventListener("click", () => {
     pendingConfirm = null;
+    errorDialogOpen = false;
     $("modal-confirm").classList.remove("open");
   });
   $("btn-confirm-ok").addEventListener("click", () => {
     const spec = pendingConfirm;
+    errorDialogOpen = false;
     if (!spec) {
       $("modal-confirm").classList.remove("open");
       return;

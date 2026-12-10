@@ -47,7 +47,8 @@ type Task struct {
 	Desc     string
 	// Cron 支持 6 段（秒 分 时 日 月 周）或 5 段（分 时 日 月 周）。
 	Cron string
-	// TimeoutSec 是单次执行超时，0 表示不限。
+	// TimeoutSec 是单次执行超时。exec、serve 模式下 0 表示不限；
+	// Lua 任务未声明或声明为 0 时使用 runner 包内置的默认上限。
 	TimeoutSec int
 	// Mode 取 exec、serve、both，空表示 exec。
 	Mode   string

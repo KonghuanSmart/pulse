@@ -24,9 +24,16 @@ const (
 	deleteStopTimeout = 10 * time.Second
 	// deleteStopPoll 是等待运行结束时的轮询间隔。
 	deleteStopPoll = 50 * time.Millisecond
-	// deleteServeTimeout 是删除任务时关闭 serve 进程的时间上限，
+	// deleteServeTimeout 是删除或停用任务时关闭 serve 进程的时间上限，
 	// 要覆盖 Shutdown 自身的 3 秒优雅退出加 5 秒强杀宽限。
 	deleteServeTimeout = 15 * time.Second
+	// activeRunMaxLines 是一次运行在内存里保留的最大日志行数。
+	// 面板是单进程，Lua 与 exec 的输出无上限时会直接撞爆整个宿主。
+	activeRunMaxLines = 2000
+	// activeRunMaxBytes 是这些保留行的总字节上限。
+	activeRunMaxBytes = 4 << 20
+	// runDrainPoll 是退出前等待运行收尾的轮询间隔。
+	runDrainPoll = 20 * time.Millisecond
 )
 
 type Options struct {
@@ -48,20 +55,31 @@ type ActiveRun struct {
 	Started   time.Time
 	Manual    bool
 
-	mu    sync.Mutex
-	lines []runner.LogLine
+	mu      sync.Mutex
+	lines   []runner.LogLine
+	bytes   int
+	dropped int
 }
 
-func (r *ActiveRun) Snapshot() []runner.LogLine {
+// Snapshot 返回内存里保留的最近一段输出，以及因超出上限被丢弃的行数。
+func (r *ActiveRun) Snapshot() ([]runner.LogLine, int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]runner.LogLine(nil), r.lines...)
+	return append([]runner.LogLine(nil), r.lines...), r.dropped
 }
 
+// append 追加一行输出；超过行数或字节上限时从头丢行，并在 dropped 里计数。
+// 日志文件仍然是完整的，这里只限制内存里保留的实时窗口。
 func (r *ActiveRun) append(stream, text string) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.lines = append(r.lines, runner.LogLine{At: time.Now(), Stream: stream, Text: text})
-	r.mu.Unlock()
+	r.bytes += len(text)
+	for len(r.lines) > activeRunMaxLines || (r.bytes > activeRunMaxBytes && len(r.lines) > 1) {
+		r.bytes -= len(r.lines[0].Text)
+		r.lines = r.lines[1:]
+		r.dropped++
+	}
 }
 
 // Core 持有后端组件与面板状态，四个绑定服务都建立在它之上。
@@ -80,7 +98,10 @@ type Core struct {
 	cfg     Settings
 	active  map[string]*ActiveRun
 	cancels map[string]context.CancelFunc
-	syncErr string
+	// deleting 是正在被删除的任务：从开始删到删完之间不允许再开始新运行，
+	// 否则已删除任务的日志目录与运行记录会被写回来。
+	deleting map[string]bool
+	syncErr  string
 
 	syncing  atomic.Bool
 	syncWake chan struct{}
@@ -102,6 +123,7 @@ func New(opts Options) (*Core, error) {
 		cfgErr:   errorText(opts.SettingsErr),
 		active:   make(map[string]*ActiveRun),
 		cancels:  make(map[string]context.CancelFunc),
+		deleting: make(map[string]bool),
 		syncWake: make(chan struct{}, 1),
 	}
 	c.sampler.SetOnChange(c.emitClock)
@@ -122,12 +144,24 @@ func (c *Core) Start(ctx context.Context) {
 // Fire 执行一次调度触发的运行，并把实时输出推给前端。
 func (c *Core) Fire(ctx context.Context, req runner.FireRequest) {
 	run := c.beginRun(req.Meta.TaskID, req.Meta.RunID, req.Meta.Mode, req.Meta.ScheduledMs, req.Meta.Manual)
+	if run == nil {
+		return
+	}
 	req.OnLine = run.append
 	c.dispatch.Fire(ctx, req)
 	c.endRun(req.Meta.RunID)
 }
 
+// beginRun 登记一次正在进行的运行；任务此刻不允许运行时返回 nil。
+// 调度器可能持着过期的触发快照，这里按注册表兜底拦一次，
+// 避免已删除或已停用的任务重建 logs/<task-id>/ 并写回一条孤儿运行记录。
 func (c *Core) beginRun(taskID, runID, mode string, scheduled int64, manual bool) *ActiveRun {
+	c.mu.Lock()
+	if !c.runnableLocked(taskID, manual) {
+		c.mu.Unlock()
+		log.Printf("任务 %s 已删除、停用或不可用，丢弃本次运行", taskID)
+		return nil
+	}
 	run := &ActiveRun{
 		RunID:     runID,
 		TaskID:    taskID,
@@ -136,12 +170,30 @@ func (c *Core) beginRun(taskID, runID, mode string, scheduled int64, manual bool
 		Started:   c.clk.Now(),
 		Manual:    manual,
 	}
-	c.mu.Lock()
 	c.active[runID] = run
 	c.mu.Unlock()
 	c.emitRuns(taskID, runID, RunStarted)
 	c.emitTasks(ReasonRun)
 	return run
+}
+
+// runnableLocked 报告任务此刻还能不能开始一次运行。正在被删除的任务一律不能；
+// 调度触发还要求任务仍在注册表里、启用且可用，手动运行只受删除限制（与界面一致）。
+func (c *Core) runnableLocked(taskID string, manual bool) bool {
+	if c.deleting[taskID] {
+		return false
+	}
+	if manual {
+		return true
+	}
+	if c.reg == nil {
+		return false
+	}
+	tk, ok := c.reg.Find(taskID)
+	if !ok || !tk.Enabled || tk.Unavailable != "" {
+		return false
+	}
+	return true
 }
 
 func (c *Core) endRun(runID string) {
@@ -222,6 +274,17 @@ func (c *Core) DeleteTask(id string) error {
 	if _, ok := c.Task(id); !ok {
 		return fmt.Errorf("任务 %s 不存在", id)
 	}
+	// 从这里开始这个任务不允许再开始新运行：注册表改完到调度表重建之间还有一段窗口，
+	// 期间过期的触发不能把日志目录和运行记录写回来。
+	c.mu.Lock()
+	c.deleting[id] = true
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.deleting, id)
+		c.mu.Unlock()
+	}()
+
 	if err := c.stopForDelete(id); err != nil {
 		return err
 	}
@@ -251,6 +314,7 @@ func (c *Core) DeleteTask(id string) error {
 	if err := c.dispatch.CloseServe(serveCtx, id); err != nil {
 		cleanupErrs = append(cleanupErrs, err)
 	}
+	c.runner.CloseLua(id)
 	if err := c.runner.History().RemoveTask(id); err != nil {
 		cleanupErrs = append(cleanupErrs, err)
 	}
@@ -306,8 +370,22 @@ func removeTaskFile(tk task.Task) error {
 	return nil
 }
 
+// SetEnabled 启用或停用任务。停用时关闭该任务正在被监督的 serve 进程，
+// 不让它在后台被自动重启；重新启用后下一次触发会重新拉起。
 func (c *Core) SetEnabled(id string, enabled bool) error {
-	return c.updateRegistry(func(reg *task.Registry) error { return reg.SetEnabled(id, enabled) })
+	if err := c.updateRegistry(func(reg *task.Registry) error { return reg.SetEnabled(id, enabled) }); err != nil {
+		return err
+	}
+	if enabled {
+		return nil
+	}
+	serveCtx, cancelServe := context.WithTimeout(c.context(), deleteServeTimeout)
+	defer cancelServe()
+	if err := c.dispatch.CloseServe(serveCtx, id); err != nil {
+		return fmt.Errorf("任务 %s 已停用，但 serve 进程关闭失败: %w", id, err)
+	}
+	c.emitTasks(ReasonServe)
+	return nil
 }
 
 func (c *Core) ServeState(taskID string) (runner.ServeState, bool) {
@@ -355,6 +433,23 @@ func (c *Core) RunningCount() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.active)
+}
+
+// WaitRuns 等所有进行中的运行结束（运行记录已写入 runs.jsonl），最多等到 ctx 结束。
+// 返回 false 表示还有运行没结束，调用方应当放弃等待、按超时退出。
+func (c *Core) WaitRuns(ctx context.Context) bool {
+	ticker := time.NewTicker(runDrainPoll)
+	defer ticker.Stop()
+	for {
+		if c.RunningCount() == 0 {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return c.RunningCount() == 0
+		case <-ticker.C:
+		}
+	}
 }
 
 // ActiveRuns 返回正在进行的运行，最新的在最前。
@@ -457,7 +552,7 @@ func (c *Core) TodayRuns() (ok int, fail int, err error) {
 		switch rec.Status {
 		case runner.StatusOK:
 			ok++
-		case runner.StatusSkipped:
+		case runner.StatusSkipped, runner.StatusCanceled:
 		default:
 			fail++
 		}
@@ -497,8 +592,8 @@ func (c *Core) LastRecords() (map[string]runner.RunRecord, error) {
 	return out, nil
 }
 
-func (c *Core) ReadLog(taskID, runID string) ([]runner.LogLine, error) {
-	return c.runner.ReadLog(taskID, runID)
+func (c *Core) ReadLogTail(taskID, runID string, maxLines int) (runner.LogTail, error) {
+	return c.runner.ReadLogTail(taskID, runID, maxLines)
 }
 
 func (c *Core) ClearLog(taskID, runID string) error {

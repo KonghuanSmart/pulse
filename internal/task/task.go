@@ -377,8 +377,13 @@ func (r *Registry) SetCron(id, expr string) error {
 	}
 	expr = strings.TrimSpace(expr)
 	if expr != "" {
-		if _, err := cron.Parse(expr); err != nil {
+		sched, err := cron.Parse(expr)
+		if err != nil {
 			return fmt.Errorf("任务 %s 的 cron 无效: %w", id, err)
+		}
+		// 解析通过不代表会触发：2 月 30 日这类表达式永远不会匹配，存下去只会静默不跑。
+		if !sched.Satisfiable(time.Now()) {
+			return fmt.Errorf("任务 %s 的 cron %q 永远不会触发，请检查日期、月份与星期的组合", id, expr)
 		}
 	}
 	t.CronExpr = expr

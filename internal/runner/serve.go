@@ -283,10 +283,18 @@ func (m *ServeManager) Trigger(ctx context.Context, req ServeRequest) (RunRecord
 				rec := meta.record(StatusFailed)
 				rec.LogPath = logFile.Path()
 				rec.Error = fmt.Sprintf("serve 进程在运行中退出: %v", sess.exitErr)
+				if sess.stoppedByPanel.Load() {
+					rec.Status = StatusCanceled
+					rec.Error = "面板关闭了 serve 进程，本次运行中止"
+				}
 				return m.recordRun(rec)
 			}
 			switch msg.Type {
 			case "log":
+				// run_id 是可选字段：带了且不是本轮就丢弃，避免上一轮滞后的输出混进这一轮。
+				if msg.RunID != "" && msg.RunID != meta.RunID {
+					continue
+				}
 				stream := msg.Stream
 				if stream == "" {
 					stream = "out"
@@ -323,9 +331,9 @@ func (m *ServeManager) Trigger(ctx context.Context, req ServeRequest) (RunRecord
 			return m.recordRun(rec)
 		case <-ctx.Done():
 			_ = sess.send(map[string]any{"type": "cancel", "run_id": meta.RunID})
-			rec := meta.record(StatusFailed)
+			rec := meta.record(StatusCanceled)
 			rec.LogPath = logFile.Path()
-			rec.Error = "运行被取消: " + ctx.Err().Error()
+			rec.Error = "运行被取消"
 			return m.recordRun(rec)
 		}
 	}
@@ -347,6 +355,7 @@ func (m *ServeManager) Shutdown(ctx context.Context) error {
 	if sess == nil {
 		return nil
 	}
+	sess.stoppedByPanel.Store(true)
 
 	if err := sess.send(map[string]any{"type": "shutdown"}); err != nil {
 		// stdin 已断，进程可能已经退出，下面仍按退出等待处理。
@@ -390,24 +399,41 @@ func (m *ServeManager) recordRun(rec RunRecord) (RunRecord, error) {
 }
 
 func (m *ServeManager) startSession(ctx context.Context) (*serveSession, error) {
-	cmd := exec.Command(m.task.Path, "serve", "--ipc", "stdio")
-	cmd.Dir = filepath.Dir(m.task.Path)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("任务 %s 的 serve 进程无法接 stdin: %w", m.task.ID, err)
-	}
-	stdout, err := cmd.StdoutPipe()
+	// 输出管道由我们自己持有读端：cmd.Wait 不会替我们关闭它们，
+	// 这样进程退出后可以先排空缓冲，再主动收尾，不必等孙进程关掉继承的写端。
+	stdout, stdoutW, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("任务 %s 的 serve 进程无法接 stdout: %w", m.task.ID, err)
 	}
-	stderr, err := cmd.StderrPipe()
+	stderr, stderrW, err := os.Pipe()
 	if err != nil {
+		stdout.Close()
+		stdoutW.Close()
 		return nil, fmt.Errorf("任务 %s 的 serve 进程无法接 stderr: %w", m.task.ID, err)
 	}
+
+	cmd := exec.Command(m.task.Path, "serve", "--ipc", "stdio")
+	cmd.Dir = filepath.Dir(m.task.Path)
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		stdout.Close()
+		stdoutW.Close()
+		stderr.Close()
+		stderrW.Close()
+		return nil, fmt.Errorf("任务 %s 的 serve 进程无法接 stdin: %w", m.task.ID, err)
+	}
 	if err := cmd.Start(); err != nil {
+		stdout.Close()
+		stdoutW.Close()
+		stderr.Close()
+		stderrW.Close()
 		return nil, fmt.Errorf("任务 %s 的 serve 进程启动失败: %w", m.task.ID, err)
 	}
+	stdoutW.Close()
+	stderrW.Close()
 
 	sess := &serveSession{
 		cmd:    cmd,
@@ -415,6 +441,8 @@ func (m *ServeManager) startSession(ctx context.Context) (*serveSession, error) 
 		msgs:   make(chan serveMsg, serveMsgBuffer),
 		stop:   make(chan struct{}),
 		exited: make(chan struct{}),
+		stdout: stdout,
+		stderr: stderr,
 	}
 	sess.readers.Add(2)
 	go func() {
@@ -425,12 +453,7 @@ func (m *ServeManager) startSession(ctx context.Context) (*serveSession, error) 
 		defer sess.readers.Done()
 		m.pumpStderr(stderr)
 	}()
-	go func() {
-		sess.readers.Wait()
-		sess.exitErr = cmd.Wait()
-		close(sess.exited)
-		close(sess.msgs)
-	}()
+	go sess.waitExit()
 
 	timer := time.NewTimer(readyTimeout)
 	defer timer.Stop()
@@ -455,31 +478,37 @@ func (m *ServeManager) startSession(ctx context.Context) (*serveSession, error) 
 }
 
 func (m *ServeManager) pumpStdout(sess *serveSession, r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.TrimSpace(line) == "" {
-			continue
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, _, readErr := readBoundedLine(reader, maxLineBytes)
+		if text := string(line); strings.TrimSpace(text) != "" {
+			var msg serveMsg
+			if err := json.Unmarshal([]byte(text), &msg); err != nil {
+				m.appendServeLog("out", "非协议输出: "+text)
+			} else {
+				select {
+				case sess.msgs <- msg:
+				case <-sess.stop:
+					return
+				}
+			}
 		}
-		var msg serveMsg
-		if err := json.Unmarshal([]byte(line), &msg); err != nil {
-			m.appendServeLog("out", "非协议输出: "+line)
-			continue
-		}
-		select {
-		case sess.msgs <- msg:
-		case <-sess.stop:
+		if readErr != nil {
 			return
 		}
 	}
 }
 
 func (m *ServeManager) pumpStderr(r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
-	for scanner.Scan() {
-		m.appendServeLog("err", scanner.Text())
+	reader := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, _, readErr := readBoundedLine(reader, maxLineBytes)
+		if len(line) > 0 || readErr == nil {
+			m.appendServeLog("err", string(line))
+		}
+		if readErr != nil {
+			return
+		}
 	}
 }
 
@@ -490,7 +519,7 @@ func (m *ServeManager) appendServeLog(stream, line string) {
 		log.Printf("任务 %s 创建 serve 日志目录失败: %v", m.task.ID, err)
 		return
 	}
-	file, err := os.OpenFile(filepath.Join(dir, "serve.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	file, err := os.OpenFile(filepath.Join(dir, serveLogName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		log.Printf("任务 %s 打开 serve 日志失败: %v", m.task.ID, err)
 		return
@@ -511,10 +540,38 @@ type serveSession struct {
 	// exited 在进程退出且输出读完后关闭，exitErr 在此之前写入。
 	exited  chan struct{}
 	exitErr error
+	// stdout/stderr 是输出管道的读端，进程退出后由 waitExit 收尾关闭。
+	stdout io.Closer
+	stderr io.Closer
 
 	writeMu  sync.Mutex
 	readers  sync.WaitGroup
 	stopOnce sync.Once
+
+	stoppedByPanel atomic.Bool
+}
+
+// waitExit 等进程退出后收尾：读协程等不到 EOF（孙进程仍持有写端）或卡在投递上时，
+// 宽限一段时间就放开投递并关掉读端，保证 exited 一定会关闭，不无限期挂住触发。
+func (s *serveSession) waitExit() {
+	s.exitErr = s.cmd.Wait()
+	drained := make(chan struct{})
+	go func() {
+		s.readers.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-time.After(pipeDrainGrace):
+		s.stopOnce.Do(func() { close(s.stop) })
+		_ = s.stdout.Close()
+		_ = s.stderr.Close()
+		<-drained
+	}
+	_ = s.stdout.Close()
+	_ = s.stderr.Close()
+	close(s.exited)
+	close(s.msgs)
 }
 
 func (s *serveSession) send(v any) error {

@@ -55,6 +55,36 @@ func TestParseMeta(t *testing.T) {
 	}
 }
 
+func TestParseMetaUnknownDirectiveIgnored(t *testing.T) {
+	source := "-- @name 任务\n" +
+		"-- @desc 带未知指令的任务\n" +
+		"-- @crno */5 * * * * *\n" +
+		"-- @cron */5 * * * * *\n" +
+		"-- @timeout 60\n" +
+		"-- @param token label=\"Cookie\"\n" +
+		"print(1)\n"
+
+	meta, err := ParseMeta("tasks/unknown.lua", []byte(source))
+	if err != nil {
+		t.Fatalf("未知指令不应导致解析失败: %v", err)
+	}
+	if meta.Name != "任务" {
+		t.Errorf("name = %q，期望 %q", meta.Name, "任务")
+	}
+	if meta.Desc != "带未知指令的任务" {
+		t.Errorf("desc = %q", meta.Desc)
+	}
+	if meta.Cron != "*/5 * * * * *" {
+		t.Errorf("cron = %q", meta.Cron)
+	}
+	if meta.TimeoutSec != 60 {
+		t.Errorf("timeout = %d，期望 60", meta.TimeoutSec)
+	}
+	if len(meta.Params) != 1 || meta.Params[0].Key != "token" || meta.Params[0].Label != "Cookie" {
+		t.Errorf("param 解析错误: %+v", meta.Params)
+	}
+}
+
 func TestParseMetaInvalid(t *testing.T) {
 	cases := []struct {
 		name string
@@ -70,11 +100,6 @@ func TestParseMetaInvalid(t *testing.T) {
 			name: "缺少 cron",
 			src:  "-- @name 只有名字\nprint(1)\n",
 			want: "缺少 @cron",
-		},
-		{
-			name: "未知指令",
-			src:  "-- @name 任务\n-- @crno */5 * * * * *\n-- @cron */5 * * * * *\n",
-			want: "第 2 行: 未知指令 @crno",
 		},
 		{
 			name: "重复声明",

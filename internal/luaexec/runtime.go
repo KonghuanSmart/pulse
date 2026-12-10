@@ -23,9 +23,10 @@ import (
 
 // 运行状态，取值与 runner 的运行记录一致。
 const (
-	StatusOK      = "ok"
-	StatusFailed  = "failed"
-	StatusTimeout = "timeout"
+	StatusOK       = "ok"
+	StatusFailed   = "failed"
+	StatusTimeout  = "timeout"
+	StatusCanceled = "canceled"
 )
 
 // Request 是一次 Lua 任务的运行输入。
@@ -109,6 +110,30 @@ func (m *Manager) runtime(taskID string) *taskRuntime {
 	return rt
 }
 
+// Close 关闭并移除任务的常驻运行时，释放 LState 与 HTTP 连接。
+// lua-store/ 下的持久 KV 与 cookie 数据保留在磁盘上：删除任务不删用户数据，
+// 任务重新加入时会重新读回。
+func (m *Manager) Close(taskID string) {
+	m.mu.Lock()
+	rt, ok := m.runtimes[taskID]
+	delete(m.runtimes, taskID)
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	rt.close()
+}
+
+// close 释放运行时的常驻资源；调用方需保证该任务没有正在进行的运行。
+func (rt *taskRuntime) close() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.resetState()
+	if rt.client != nil {
+		rt.client.CloseIdleConnections()
+	}
+}
+
 // taskRuntime 是一个任务的全部常驻状态。
 type taskRuntime struct {
 	mgr    *Manager
@@ -184,7 +209,7 @@ func (rt *taskRuntime) run(ctx context.Context, req Request) (res Result) {
 	if err := ctx.Err(); err != nil {
 		res.Status = statusForContext(err)
 		res.Code = -1
-		res.Error = err.Error()
+		res.Error = contextErrorText(err)
 		return res
 	}
 
@@ -213,7 +238,7 @@ func (rt *taskRuntime) run(ctx context.Context, req Request) (res Result) {
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		res.Status = statusForContext(ctxErr)
-		res.Error = ctxErr.Error()
+		res.Error = contextErrorText(ctxErr)
 	}
 	return res
 }
@@ -306,10 +331,26 @@ func (rt *taskRuntime) emit(stream, line string) {
 }
 
 func statusForContext(err error) string {
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
 		return StatusTimeout
+	case errors.Is(err, context.Canceled):
+		return StatusCanceled
+	default:
+		return StatusFailed
 	}
-	return StatusFailed
+}
+
+// contextErrorText 把取消/超时归类成界面可读的原因。
+func contextErrorText(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "运行被取消"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "运行超时"
+	default:
+		return err.Error()
+	}
 }
 
 // errText 把 Lua 侧的错误对象转成文本，兼容 error("...") 与 error(table) 两种用法。

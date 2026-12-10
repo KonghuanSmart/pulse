@@ -122,6 +122,13 @@ func (s *Schedule) Next(after time.Time) time.Time {
 	return time.Time{}
 }
 
+// Satisfiable 报告表达式从 after 起在搜索窗口内是否存在触发时刻。
+// 解析能通过但永远匹配不到的表达式（例如 2 月 30 日）在 Next 里返回零值，
+// 保存这类表达式时用本方法报错，避免任务静默不触发。
+func (s *Schedule) Satisfiable(after time.Time) bool {
+	return !s.Next(after).IsZero()
+}
+
 func (s *Schedule) dayMatches(t time.Time) bool {
 	byDay := s.day&bit(uint(t.Day())) != 0
 	byWeek := s.week&bit(uint(int(t.Weekday()))) != 0

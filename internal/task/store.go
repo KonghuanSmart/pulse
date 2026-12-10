@@ -13,7 +13,7 @@ import (
 const storeFileName = "tasks.json"
 
 // Store 负责数据目录下的任务注册表读写。
-// 目录布局：<dir>/tasks.json、<dir>/logs/<task-id>/、<dir>/runs.json。
+// 目录布局：<dir>/tasks.json、<dir>/logs/<task-id>/、<dir>/runs.jsonl（旧版 runs.json 启动时迁移）。
 type Store struct {
 	mu  sync.Mutex
 	dir string

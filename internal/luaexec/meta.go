@@ -2,6 +2,7 @@ package luaexec
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -16,8 +17,10 @@ import (
 //	@name   <显示名>                     必填
 //	@desc   <说明>                       可选
 //	@cron   <5 段或 6 段 cron>            必填
-//	@timeout <单次执行超时秒数>            可选，0 表示不限
+//	@timeout <单次执行超时秒数>            可选，未声明或声明 0 时使用默认上限
 //	@param  <key> label="..." type=text default="..." required secret options="a,b"
+//
+// 未知指令只打警告不阻断：任务仍然可用、可调度，避免因为一行 @author 之类的注释整任务不可用。
 type Meta struct {
 	Name       string
 	Desc       string
@@ -117,7 +120,7 @@ func ParseMeta(path string, src []byte) (Meta, error) {
 			paramLines[p.Key] = lineNo
 			meta.Params = append(meta.Params, p)
 		default:
-			return Meta{}, parseError(path, lineNo, "未知指令 @%s，只支持 @name、@desc、@cron、@timeout、@param", directive)
+			log.Printf("Lua 任务 %s 第 %d 行: 忽略未知指令 @%s", path, lineNo, directive)
 		}
 	}
 

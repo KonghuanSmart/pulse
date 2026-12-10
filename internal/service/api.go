@@ -109,16 +109,58 @@ func (p *Pulse) ListRuns(taskID string, limit int) ([]RunRow, error) {
 	return p.core.runRows(taskID, limit)
 }
 
-// RunOutput 返回一次运行的输出；运行进行中时返回内存里的实时输出。
+// RunOutput 返回一次运行的输出尾部（默认最多 runner.DefaultLogTailLines 行）；
+// 运行进行中时返回内存里的实时输出。被省略的行数见 dropped。
 func (p *Pulse) RunOutput(taskID, runID string) (RunOutput, error) {
-	if run, ok := p.core.LiveRun(runID); ok {
-		return RunOutput{RunID: runID, TaskID: run.TaskID, Active: true, Lines: logLineViews(run.Snapshot())}, nil
+	return p.RunOutputWindow(taskID, runID, 0)
+}
+
+// RunOutputWindow 返回一次运行最近 maxLines 行的输出；maxLines<=0 时用默认窗口。
+// 只按窗口读取日志尾部，不再把整个日志文件组装成全部行。
+// 进行中的运行在内存里只保留 activeRunMaxLines 行，请求更大的窗口时改从完整的日志文件读尾部。
+func (p *Pulse) RunOutputWindow(taskID, runID string, maxLines int) (RunOutput, error) {
+	if maxLines <= 0 {
+		maxLines = runner.DefaultLogTailLines
 	}
-	lines, err := p.core.ReadLog(taskID, runID)
+	if run, ok := p.core.LiveRun(runID); ok {
+		if maxLines > activeRunMaxLines {
+			tail, err := p.core.ReadLogTail(run.TaskID, runID, maxLines)
+			if err != nil {
+				return RunOutput{}, err
+			}
+			return RunOutput{
+				RunID:   runID,
+				TaskID:  run.TaskID,
+				Active:  true,
+				Lines:   logLineViews(tail.Lines),
+				Total:   tail.Total,
+				Dropped: tail.Dropped,
+				Limit:   maxLines,
+			}, nil
+		}
+		lines, dropped := run.Snapshot()
+		return RunOutput{
+			RunID:   runID,
+			TaskID:  run.TaskID,
+			Active:  true,
+			Lines:   logLineViews(lines),
+			Total:   len(lines) + dropped,
+			Dropped: dropped,
+			Limit:   activeRunMaxLines,
+		}, nil
+	}
+	tail, err := p.core.ReadLogTail(taskID, runID, maxLines)
 	if err != nil {
 		return RunOutput{}, err
 	}
-	return RunOutput{RunID: runID, TaskID: taskID, Lines: logLineViews(lines)}, nil
+	return RunOutput{
+		RunID:   runID,
+		TaskID:  taskID,
+		Lines:   logLineViews(tail.Lines),
+		Total:   tail.Total,
+		Dropped: tail.Dropped,
+		Limit:   maxLines,
+	}, nil
 }
 
 // ClearLog 清空一次运行的输出，运行历史保留。
@@ -275,11 +317,11 @@ func (p *Pulse) clockState() (ClockState, error) {
 }
 
 // skewSamples 只取真正发出去的定时触发记录：手动触发的 skew 没有精度含义，
-// 跳过与协议违规的记录没有真正发出，都不计入偏差分位数。
+// 跳过、协议违规与被取消的记录没有真正发出，都不计入偏差分位数。
 func skewSamples(records []runner.RunRecord) []float64 {
 	out := make([]float64, 0, len(records))
 	for _, rec := range records {
-		if rec.Manual || rec.Status == runner.StatusSkipped || rec.Status == runner.StatusProtocol {
+		if rec.Manual || rec.Status == runner.StatusSkipped || rec.Status == runner.StatusProtocol || rec.Status == runner.StatusCanceled {
 			continue
 		}
 		out = append(out, math.Abs(rec.SkewMs))

@@ -23,6 +23,7 @@ const (
 	StatusRunning       Status = "running"
 	StatusOK            Status = "ok"
 	StatusFailed        Status = "failed"
+	StatusCanceled      Status = "canceled"
 	StatusSkipped       Status = "skipped"
 	StatusServeAbnormal Status = "serve_abnormal"
 )
@@ -119,17 +120,24 @@ type LogLineView struct {
 	Text   string `json:"text"`
 }
 
+// RunOutput 是一次运行的输出窗口：只含最近一段行，
+// Total 是日志总行数，Dropped 是被省略的行数，Limit 是这次读取的行数上限。
 type RunOutput struct {
-	RunID  string        `json:"runId"`
-	TaskID string        `json:"taskId"`
-	Active bool          `json:"active"`
-	Lines  []LogLineView `json:"lines"`
+	RunID   string        `json:"runId"`
+	TaskID  string        `json:"taskId"`
+	Active  bool          `json:"active"`
+	Lines   []LogLineView `json:"lines"`
+	Total   int           `json:"total"`
+	Dropped int           `json:"dropped"`
+	Limit   int           `json:"limit"`
 }
 
 func statusOf(rec runner.RunRecord) Status {
 	switch rec.Status {
 	case runner.StatusOK:
 		return StatusOK
+	case runner.StatusCanceled:
+		return StatusCanceled
 	case runner.StatusSkipped:
 		return StatusSkipped
 	case runner.StatusAbnormal:
@@ -147,6 +155,8 @@ func statusText(rec runner.RunRecord) string {
 		return "超时"
 	case runner.StatusProtocol:
 		return "协议违规"
+	case runner.StatusCanceled:
+		return "已取消"
 	case runner.StatusSkipped:
 		return "跳过"
 	case runner.StatusAbnormal:

@@ -75,6 +75,9 @@ export interface RunOutput {
   taskId: string;
   active: boolean;
   lines: LogLineView[];
+  total: number;
+  dropped: number;
+  limit: number;
 }
 
 export interface RunRow {
@@ -148,7 +151,7 @@ export interface SettingsView {
 }
 
 /** Status 是任务与运行在界面上的状态取值。 */
-export type Status = "" | "running" | "ok" | "failed" | "skipped" | "serve_abnormal";
+export type Status = "" | "running" | "ok" | "failed" | "canceled" | "skipped" | "serve_abnormal";
 
 export interface TaskDetail {
   task: TaskRow;
@@ -235,6 +238,8 @@ export const Pulse = {
   runNow: bind<[string], void>("Pulse.RunNow", (id: string) => [id]),
   /** RunOutput 返回一次运行的输出；运行进行中时返回内存里的实时输出。 */
   runOutput: bind<[string, string], RunOutput>("Pulse.RunOutput", (taskID: string, runID: string) => [taskID, runID]),
+  /** RunOutputWindow 返回一次运行最近 maxLines 行的输出窗口，maxLines<=0 时用默认窗口。 */
+  runOutputWindow: bind<[string, string, number], RunOutput>("Pulse.RunOutputWindow", (taskID: string, runID: string, maxLines: number) => [taskID, runID, maxLines]),
   /** SampleNow 立即采样一次；采样结果通过 clock-changed 事件推送，错误直接返回。 */
   sampleNow: bind<[], ClockState>("Pulse.SampleNow", () => []),
   /** SaveSettings 校验并写盘设置，扫描目录变化由目录监听自动触发重扫。 */

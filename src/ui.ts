@@ -18,6 +18,8 @@ export function badgeHTML(status: Status): string {
       return '<span class="badge badge-ok"><span class="status-dot ok"></span>成功</span>';
     case "failed":
       return '<span class="badge badge-err"><span class="status-dot err"></span>失败</span>';
+    case "canceled":
+      return '<span class="badge badge-muted"><span class="status-dot muted"></span>已取消</span>';
     case "serve_abnormal":
       return '<span class="badge badge-err"><span class="status-dot err"></span>serve 异常</span>';
     case "":

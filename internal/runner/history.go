@@ -1,8 +1,14 @@
 package runner
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +20,7 @@ const (
 	StatusOK       = "ok"
 	StatusFailed   = "failed"
 	StatusTimeout  = "timeout"
+	StatusCanceled = "canceled"
 	StatusProtocol = "protocol"
 	StatusSkipped  = "skipped"
 	StatusAbnormal = "abnormal"
@@ -21,6 +28,18 @@ const (
 
 // DefaultRetentionDays 是运行历史的默认保留天数。
 const DefaultRetentionDays = 7
+
+const (
+	// historyFileName 是运行历史文件：一行一条记录，追加写入。
+	historyFileName = "runs.jsonl"
+	// historyLegacyFileName 是旧版整份 JSON 运行历史，启动时一次性迁移到 JSONL。
+	historyLegacyFileName = "runs.json"
+	// historyCompactThreshold 是累计裁剪多少条记录后重写一次文件，
+	// 避免 JSONL 只增不减；重写后的文件只含仍在保留期内的记录。
+	historyCompactThreshold = 256
+	// logSweepInterval 是清理过期日志的最小间隔，避免每次运行都扫一遍日志目录。
+	logSweepInterval = 10 * time.Minute
+)
 
 // RunRecord 是一次运行的观测记录，对应 docs/protocol.md 第 5 节。
 // 时间统一为 UTC 毫秒，偏差与耗时用毫秒浮点。
@@ -85,17 +104,22 @@ func (m Meta) record(status string) RunRecord {
 // 避免调用方每帧重读坏文件，同时保留用户修好文件后的自愈能力。
 const historyRetryInterval = 5 * time.Second
 
-// History 是 runs.json 的读写入口，写入时按保留天数裁剪。
+// History 是运行历史（JSONL）的读写入口，写入时按保留天数裁剪。
 type History struct {
 	mu        sync.Mutex
+	dir       string
 	path      string
+	legacy    string
 	retention time.Duration
 	loaded    bool
 	records   []RunRecord
 	loadErr   error
 	loadErrAt time.Time
+	pruned    int
+	lastSweep time.Time
 }
 
+// historyFile 是旧版 runs.json 的整份结构，只在启动迁移时读取。
 type historyFile struct {
 	Runs []RunRecord `json:"runs"`
 }
@@ -106,7 +130,9 @@ func OpenHistory(dir string, retentionDays int) *History {
 		retentionDays = DefaultRetentionDays
 	}
 	return &History{
-		path:      filepath.Join(dir, "runs.json"),
+		dir:       dir,
+		path:      filepath.Join(dir, historyFileName),
+		legacy:    filepath.Join(dir, historyLegacyFileName),
 		retention: time.Duration(retentionDays) * 24 * time.Hour,
 	}
 }
@@ -114,20 +140,30 @@ func OpenHistory(dir string, retentionDays int) *History {
 // nowMs 返回 UTC 毫秒，跨模块统一的运行记录时间口径。
 func nowMs() int64 { return time.Now().UTC().UnixMilli() }
 
-// Record 追加一条运行记录并落盘（原子写入）。
-// 写路径不使用读取失败的退避缓存：用户修好 runs.json 后要能立即恢复落盘。
+// Record 追加一条运行记录：默认只往 JSONL 追加一行，不再整份重写；
+// 累计裁剪到一定条数时才重写一次文件，把过期记录真正从磁盘上抹掉。
+// 写路径不使用读取失败的退避缓存：用户修好运行历史后要能立即恢复落盘。
 func (h *History) Record(rec RunRecord) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if err := h.loadLockedForce(); err != nil {
+		h.mu.Unlock()
 		return err
 	}
 	h.records = append(h.records, rec)
-	h.pruneLocked(time.Now())
-	out := historyFile{Runs: h.records}
-	if err := task.WriteJSONAtomic(h.path, out); err != nil {
-		return fmt.Errorf("写入运行历史 %s 失败: %w", h.path, err)
+	now := time.Now()
+	h.pruned += len(h.pruneLocked(now))
+	var err error
+	if h.pruned >= historyCompactThreshold {
+		h.pruned = 0
+		err = h.rewriteLocked()
+	} else {
+		err = appendHistoryLine(h.path, rec)
 	}
+	h.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	h.sweepLogs(now)
 	return nil
 }
 
@@ -141,7 +177,7 @@ func (h *History) List() ([]RunRecord, error) {
 	return append([]RunRecord(nil), h.records...), nil
 }
 
-// RemoveTask 删除某个任务的全部运行记录并落盘。
+// RemoveTask 删除某个任务的全部运行记录（重写文件）。
 func (h *History) RemoveTask(taskID string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -158,10 +194,8 @@ func (h *History) RemoveTask(taskID string) error {
 		return nil
 	}
 	h.records = kept
-	if err := task.WriteJSONAtomic(h.path, historyFile{Runs: h.records}); err != nil {
-		return fmt.Errorf("写入运行历史 %s 失败: %w", h.path, err)
-	}
-	return nil
+	h.pruned = 0
+	return h.rewriteLocked()
 }
 
 // SetRetentionDays 更新运行历史的保留天数；下一次写入时按新值裁剪。
@@ -191,24 +225,213 @@ func (h *History) loadLockedWith(force bool) error {
 	if !force && h.loadErr != nil && time.Since(h.loadErrAt) < historyRetryInterval {
 		return h.loadErr
 	}
-	var file historyFile
-	if _, err := task.ReadJSONFile(h.path, &file); err != nil {
-		h.loadErr, h.loadErrAt = fmt.Errorf("读取运行历史 %s 失败: %w", h.path, err), time.Now()
+	records, err := h.readLocked()
+	if err != nil {
+		h.loadErr, h.loadErrAt = err, time.Now()
 		return h.loadErr
 	}
-	h.records = file.Runs
+	h.records = records
+	h.pruned += len(h.pruneLocked(time.Now()))
 	h.loaded = true
 	h.loadErr = nil
 	return nil
 }
 
-func (h *History) pruneLocked(now time.Time) {
+// readLocked 读取 JSONL 运行历史，并把损坏与未落盘的迁移就地修好：
+// 不可解析的行跳过之后立刻重写回干净文件，JSONL 里没有记录时按迁移流程重来一次。
+func (h *History) readLocked() ([]RunRecord, error) {
+	records, bad, err := readHistoryFile(h.path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("读取运行历史 %s 失败: %w", h.path, err)
+		}
+		return h.migrateLocked(true)
+	}
+	if bad > 0 {
+		log.Printf("运行历史 %s 有 %d 行不可解析，已跳过这些行并重写干净的文件", h.path, bad)
+		if err := writeHistoryLines(h.path, records); err != nil {
+			return nil, fmt.Errorf("修复运行历史 %s 失败: %w", h.path, err)
+		}
+	}
+	if len(records) > 0 {
+		return records, nil
+	}
+	// 文件存在但一条记录也没有：这是历史被正常清空（删除任务、记录全部过期被裁剪）的结果，
+	// 不算丢失，不能从 .bak 恢复，否则已删除任务的记录会被重新写回来。
+	return h.migrateLocked(false)
+}
+
+// migrateLocked 把旧版 runs.json 的整份记录写成 JSONL，再把旧文件改名保留。
+// 产物落盘并读回确认之后才动旧文件；产物不可用时保留旧文件，记录仍从迁移前的内容恢复。
+// missingJSONL 表示 runs.jsonl 文件本身不存在，也就是历史真的丢了；
+// 只有这种场景才允许读回 runs.json.bak。
+func (h *History) migrateLocked(missingJSONL bool) ([]RunRecord, error) {
+	var legacy historyFile
+	ok, err := task.ReadJSONFile(h.legacy, &legacy)
+	if err != nil {
+		return nil, fmt.Errorf("读取运行历史 %s 失败: %w", h.legacy, err)
+	}
+	if !ok {
+		if !missingJSONL {
+			return nil, nil
+		}
+		return h.restoreBackupLocked()
+	}
+	if err := writeHistoryLines(h.path, legacy.Runs); err != nil {
+		return nil, fmt.Errorf("迁移运行历史到 %s 失败: %w", h.path, err)
+	}
+	records, bad, readErr := readHistoryFile(h.path)
+	if readErr != nil || bad > 0 || (len(legacy.Runs) > 0 && len(records) == 0) {
+		log.Printf("迁移产物 %s 不可用（读到 %d 条、%d 行不可解析，期望 %d 条，读回错误 %v），保留 %s 并沿用迁移前的记录",
+			h.path, len(records), bad, len(legacy.Runs), readErr, h.legacy)
+		return legacy.Runs, nil
+	}
+	if err := os.Rename(h.legacy, h.legacy+".bak"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("旧运行历史 %s 重命名为 .bak 失败（记录已迁移到 %s）: %v", h.legacy, h.path, err)
+	}
+	return records, nil
+}
+
+// restoreBackupLocked 在旧版 runs.json 已经不在了、runs.jsonl 文件本身也不存在时读回 runs.json.bak：
+// 迁移产物真的丢失时记录只剩备份里，不能让历史静默消失。恢复出来的记录立即写回 runs.jsonl，
+// 之后启动走正常读取，不必每次再读一遍备份。
+// 空但存在的 runs.jsonl 是正常清空历史的结果（rewriteLocked 写出空文件），不走这里。
+func (h *History) restoreBackupLocked() ([]RunRecord, error) {
+	backupPath := h.legacy + ".bak"
+	var backup historyFile
+	ok, err := task.ReadJSONFile(backupPath, &backup)
+	if err != nil {
+		log.Printf("读取运行历史备份 %s 失败，保持空历史: %v", backupPath, err)
+		return nil, nil
+	}
+	if !ok || len(backup.Runs) == 0 {
+		return nil, nil
+	}
+	if err := writeHistoryLines(h.path, backup.Runs); err != nil {
+		return nil, fmt.Errorf("从备份 %s 恢复运行历史失败: %w", backupPath, err)
+	}
+	log.Printf("运行历史 %s 不存在，已从备份 %s 恢复 %d 条", h.path, backupPath, len(backup.Runs))
+	return backup.Runs, nil
+}
+
+// rewriteLocked 用内存里的记录重写整个 JSONL 文件。
+func (h *History) rewriteLocked() error {
+	return writeHistoryLines(h.path, h.records)
+}
+
+// pruneLocked 按保留天数裁掉过期记录，返回被裁掉的记录。
+func (h *History) pruneLocked(now time.Time) []RunRecord {
 	cutoff := now.Add(-h.retention).UnixMilli()
 	kept := h.records[:0]
+	var removed []RunRecord
 	for _, rec := range h.records {
 		if rec.FiredMs >= cutoff {
 			kept = append(kept, rec)
+			continue
 		}
+		removed = append(removed, rec)
 	}
 	h.records = kept
+	return removed
+}
+
+// sweepLogs 清理超出保留期的运行日志、截断超限的 serve.log，按 logSweepInterval 节流。
+func (h *History) sweepLogs(now time.Time) {
+	h.mu.Lock()
+	if !h.lastSweep.IsZero() && now.Sub(h.lastSweep) < logSweepInterval {
+		h.mu.Unlock()
+		return
+	}
+	h.lastSweep = now
+	cutoff := now.Add(-h.retention)
+	h.mu.Unlock()
+
+	sweepLogFiles(h.dir, cutoff)
+	trimServeLogs(h.dir, maxServeLogBytes)
+}
+
+// appendHistoryLine 往 JSONL 追加一行运行记录。
+func appendHistoryLine(path string, rec RunRecord) error {
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("序列化运行记录失败: %w", err)
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("打开运行历史 %s 失败: %w", path, err)
+	}
+	defer file.Close()
+	if _, err := file.Write(append(line, '\n')); err != nil {
+		return fmt.Errorf("写入运行历史 %s 失败: %w", path, err)
+	}
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("同步运行历史 %s 失败: %w", path, err)
+	}
+	return nil
+}
+
+// marshalHistoryLines 把记录序列化成 JSONL 内容。
+func marshalHistoryLines(records []RunRecord) ([]byte, error) {
+	var buf bytes.Buffer
+	for _, rec := range records {
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return nil, fmt.Errorf("序列化运行记录失败: %w", err)
+		}
+		buf.Write(line)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes(), nil
+}
+
+// writeHistoryLines 整份重写 JSONL 运行历史，并确认产物已落盘：
+// 迁移与裁剪后的文件要能挺掉电，否则可能留下空或截断的 runs.jsonl。
+func writeHistoryLines(path string, records []RunRecord) error {
+	data, err := marshalHistoryLines(records)
+	if err != nil {
+		return err
+	}
+	if err := task.WriteFileAtomic(path, data); err != nil {
+		return fmt.Errorf("写入运行历史 %s 失败: %w", path, err)
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("打开运行历史 %s 失败: %w", path, err)
+	}
+	defer file.Close()
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("同步运行历史 %s 失败: %w", path, err)
+	}
+	return nil
+}
+
+// readHistoryFile 读取并解析 JSONL 运行历史，同时报告不可解析的行数。
+func readHistoryFile(path string) ([]RunRecord, int, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	records, bad := parseHistoryLines(raw)
+	return records, bad, nil
+}
+
+// parseHistoryLines 解析 JSONL 运行历史，返回记录与不可解析的行数。
+// 写记录时被中断会留下半截行，之后的追加又会把它夹到中间，
+// 因此任何不可解析的行都只跳过并计数，由调用方重写干净文件，一次半截写不会永久破坏历史。
+func parseHistoryLines(raw []byte) ([]RunRecord, int) {
+	lines := strings.Split(string(raw), "\n")
+	records := make([]RunRecord, 0, len(lines))
+	bad := 0
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec RunRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			bad++
+			continue
+		}
+		records = append(records, rec)
+	}
+	return records, bad
 }
