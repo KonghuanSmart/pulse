@@ -98,6 +98,7 @@ func (r *Runner) RunExec(ctx context.Context, req ExecRequest) (rec RunRecord, e
 
 	cmd := exec.Command(req.Task.Path, args...)
 	cmd.Dir = filepath.Dir(req.Task.Path)
+	hideConsoleWindow(cmd)
 
 	// 输出管道由我们自己持有读端：cmd.Wait 不会替我们关闭它们，
 	// 这样进程退出后可以先排空缓冲，再主动收尾，不必等孙进程关掉继承的写端。

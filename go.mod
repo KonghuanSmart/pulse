@@ -6,6 +6,7 @@ tool github.com/egoist/mygo/cmd/mygo
 
 require (
 	github.com/egoist/mygo v0.11.1
+	github.com/lobehub/lobe-mygo v0.0.0-20261204063053-301314e86855
 	github.com/yuin/gopher-lua v1.1.2
 	golang.org/x/text v0.43.0
 )

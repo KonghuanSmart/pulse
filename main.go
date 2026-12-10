@@ -7,8 +7,10 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"pulse/internal/clock"
+	"pulse/internal/nativeui"
 	"pulse/internal/runner"
 	"pulse/internal/scheduler"
 	"pulse/internal/service"
@@ -92,8 +94,9 @@ func main() {
 	sched := scheduler.New(clk, sampler, core)
 	core.SetScheduler(sched)
 
-	// 只把页面要用的方法暴露给前端，Core 的内部方法不跨进程。
-	mygo.Bind(service.NewPulse(core))
+	// 界面直接调用服务层，native UI 不再经过 WebView 的 RPC 桥。
+	pulse := service.NewPulse(core)
+	native := nativeui.New(pulse)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
@@ -124,9 +127,9 @@ func main() {
 			MinWidth:  1280,
 			MinHeight: 640,
 			StateKey:  "main",
-			URL:       "/",
+			Content:   ui.View(native.View),
 		})
-		if startTray(ctx, core) != nil {
+		if startTray(ctx, core, native.ShowPage) != nil {
 			// 有托盘才拦截关闭：点关闭按钮只把窗口收进托盘，退出走托盘菜单。
 			mainWindow.OnClose(func(e *mygo.CloseEvent) {
 				if quitting {

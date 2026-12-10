@@ -30,6 +30,8 @@ const toolTipInterval = time.Second
 type trayUI struct {
 	ctx  context.Context
 	core *service.Core
+	// openPage 把界面切到指定页面，托盘菜单的「今日统计」用它打开日志页。
+	openPage func(string)
 
 	tray *mygo.Tray
 	menu *mygo.Menu
@@ -48,8 +50,8 @@ type trayUI struct {
 }
 
 // startTray 创建托盘图标与菜单。只能在应用就绪、主窗口建好之后调用。
-func startTray(ctx context.Context, core *service.Core) *trayUI {
-	t := &trayUI{ctx: ctx, core: core}
+func startTray(ctx context.Context, core *service.Core, openPage func(string)) *trayUI {
+	t := &trayUI{ctx: ctx, core: core, openPage: openPage}
 
 	t.showItem = &mygo.MenuItem{
 		Label: "显示主窗口",
@@ -256,11 +258,8 @@ func (t *trayUI) calibrate(*mygo.MenuItem, *mygo.Window) {
 
 func (t *trayUI) openLogs(*mygo.MenuItem, *mygo.Window) {
 	showMainWindow()
-	if err := service.PageRequested.Broadcast(service.PageRequestedEvent{
-		At:   time.Now().UnixMilli(),
-		Page: "logs",
-	}); err != nil {
-		log.Printf("通知页面跳转失败: %v", err)
+	if t.openPage != nil {
+		t.openPage("logs")
 	}
 }
 

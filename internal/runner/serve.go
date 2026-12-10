@@ -414,6 +414,7 @@ func (m *ServeManager) startSession(ctx context.Context) (*serveSession, error) 
 
 	cmd := exec.Command(m.task.Path, "serve", "--ipc", "stdio")
 	cmd.Dir = filepath.Dir(m.task.Path)
+	hideConsoleWindow(cmd)
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 
