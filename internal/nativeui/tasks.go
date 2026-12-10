@@ -499,11 +499,16 @@ func softButton(c *ui.Context, tk *theme.Tokens, label string, t tone) ui.Elemen
 
 func (a *App) cardMenu(c *ui.Context, t service.TaskRow, target ui.Element) {
 	items := []overlay.MenuItem{
+		{Key: "open-path", Label: "打开路径", Icon: lucide.FolderOpen()},
 		{Key: "copy-path", Label: "复制路径", Icon: lucide.Copy()},
 		{Divider: true},
 		{Key: "delete", Label: "删除", Icon: lucide.Trash2(), Danger: true},
 	}
 	switch overlay.ContextMenu(c, target, overlay.DropdownMenuProps{Items: items}) {
+	case "open-path":
+		if err := openTaskPath(t.Path); err != nil {
+			a.toastError("打开路径失败", err)
+		}
 	case "copy-path":
 		c.WriteClipboard(t.Path)
 		a.toastSuccess("已复制！", t.Path)
