@@ -11,6 +11,7 @@ const (
 	ReasonRun      ChangeReason = "run"
 	ReasonServe    ChangeReason = "serve"
 	ReasonSettings ChangeReason = "settings"
+	ReasonPause    ChangeReason = "pause"
 )
 
 // RunState 是一次运行记录的变化状态。
@@ -45,6 +46,12 @@ type SettingsChangedEvent struct {
 	At int64 `json:"at"`
 }
 
+// PageRequestedEvent 是托盘菜单请求的页面切换。
+type PageRequestedEvent struct {
+	At   int64  `json:"at"`
+	Page string `json:"page"`
+}
+
 // TasksChanged 在任务注册表、调度状态或运行状态变化时推给页面。
 var TasksChanged = mygo.NewEvent[TasksChangedEvent]("tasks-changed")
 
@@ -56,3 +63,6 @@ var ClockChanged = mygo.NewEvent[ClockChangedEvent]("clock-changed")
 
 // SettingsChanged 在设置写盘后推给页面。
 var SettingsChanged = mygo.NewEvent[SettingsChangedEvent]("settings-changed")
+
+// PageRequested 在托盘菜单要求页面跳转时推给页面。
+var PageRequested = mygo.NewEvent[PageRequestedEvent]("page-requested")

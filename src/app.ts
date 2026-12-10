@@ -91,7 +91,7 @@ let settingsView: SettingsView | null = null;
 let settingsDraft: SettingsInput = { scanDir: "", retentionDays: 0, calibrateMinutes: 0, servers: [] };
 let pendingConfirm: ConfirmSpec | null = null;
 let lastChartWidth = 0;
-let taskList: TaskList = { tasks: [], runningCount: 0, syncing: false };
+let taskList: TaskList = { tasks: [], runningCount: 0, syncing: false, paused: false };
 let listSeq = 0;
 let clockData: ClockState | null = null;
 let triggerRuns: RunRow[] = [];
@@ -203,7 +203,11 @@ function renderTelemetry(): void {
     .filter((t) => t.nextAtMs > 0)
     .reduce<TaskRow | null>((acc, t) => (acc === null || t.nextAtMs < acc.nextAtMs ? t : acc), null);
   $("task-kpi-next").textContent = soonest ? fmtCountdown(remainingSec(soonest)) : "—";
-  $("task-kpi-next-name").textContent = soonest ? soonest.name : "暂无启用中的任务";
+  $("task-kpi-next-name").textContent = soonest
+    ? soonest.name
+    : taskList.paused
+      ? "调度已暂停"
+      : "暂无启用中的任务";
   const clock = clockData;
   const p95 = clock && clock.p95Ms !== undefined ? clock.p95Ms : null;
   $("task-kpi-p95").textContent = p95 === null ? "—" : "±" + Math.abs(p95).toFixed(2) + " ms";
@@ -463,6 +467,7 @@ function syncTaskRows(
 }
 
 function renderTasks(): void {
+  renderPauseBanner();
   const rows = renderTaskChrome();
   if (state.viewMode === "matrix") {
     syncTaskRows($("task-matrix-container"), rows, matrixNodes, "matrix");
@@ -473,6 +478,10 @@ function renderTasks(): void {
     container.insertAdjacentHTML("afterbegin", STREAMLINE_HEAD);
   }
   syncTaskRows(container, rows, streamlineNodes, "streamline");
+}
+
+function renderPauseBanner(): void {
+  $("pause-banner").style.display = taskList.paused ? "flex" : "none";
 }
 
 function refreshTaskLive(): void {
@@ -1727,6 +1736,11 @@ export function mountApp(root: HTMLElement): void {
   });
   events.settingsChanged.on(() => {
     void refreshSettings().catch((err) => showErrorDialog("刷新设置失败", err));
+  });
+  events.pageRequested.on((ev) => {
+    const page = ev.page as PageId;
+    if (page !== "tasks" && page !== "logs" && page !== "clock" && page !== "settings") return;
+    switchPage(page);
   });
   void refreshTasks().catch((err) => showErrorDialog("加载任务列表失败", err));
   void refreshClock().catch((err) => showErrorDialog("加载授时状态失败", err));

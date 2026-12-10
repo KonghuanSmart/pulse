@@ -64,6 +64,7 @@ type TaskList struct {
 	Tasks        []TaskRow `json:"tasks"`
 	RunningCount int       `json:"runningCount"`
 	Syncing      bool      `json:"syncing"`
+	Paused       bool      `json:"paused"`
 	ScanError    string    `json:"scanError,omitempty"`
 	HistoryError string    `json:"historyError,omitempty"`
 }
@@ -305,7 +306,7 @@ func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running m
 		Params:      paramRows(tk),
 	}
 
-	if tk.Enabled && tk.Unavailable == "" {
+	if tk.Enabled && tk.Unavailable == "" && !c.Paused() {
 		if at, ok := c.NextFire(tk.ID); ok {
 			row.Next = formatLocalTime(at.UnixMilli())
 			row.NextAtMs = at.UnixMilli()

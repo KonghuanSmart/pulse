@@ -49,6 +49,8 @@ type Scheduler struct {
 	mu      sync.Mutex
 	entries []*entry
 	busy    map[string]bool
+	// paused 是全局调度开关：暂停时不触发新运行，手动运行不受影响。
+	paused bool
 	// cancels 是各任务正在进行运行的取消函数，供界面停止运行。
 	cancels map[string]context.CancelFunc
 	// lastCalibrateAttempt 是上一次补校尝试的时刻，避免校准失败后密集重试。
@@ -126,6 +128,50 @@ func nextFire(sched *cron.Schedule, after time.Time) time.Time {
 	return sched.Next(after.In(time.Local)).UTC()
 }
 
+// SetPaused 打开或关闭全局调度开关。暂停时不触发新运行；恢复时按当前时刻重新排程，
+// 暂停期间错过的触发不补跑。
+func (s *Scheduler) SetPaused(paused bool) {
+	s.mu.Lock()
+	if s.paused == paused {
+		s.mu.Unlock()
+		return
+	}
+	s.paused = paused
+	if !paused {
+		now := s.clk.Now()
+		for _, e := range s.entries {
+			e.next = nextFire(e.sched, now)
+		}
+	}
+	s.mu.Unlock()
+	s.poke()
+}
+
+// Paused 报告调度是否处于暂停状态。
+func (s *Scheduler) Paused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.paused
+}
+
+// Next 返回最近的下一次触发时刻与任务名。
+func (s *Scheduler) Next() (time.Time, string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var at time.Time
+	var name string
+	found := false
+	for _, e := range s.entries {
+		if e.next.IsZero() {
+			continue
+		}
+		if !found || e.next.Before(at) {
+			at, name, found = e.next, e.task.Describe.Name, true
+		}
+	}
+	return at, name, found
+}
+
 // NextFire 返回任务的下一次触发时刻。
 func (s *Scheduler) NextFire(taskID string) (time.Time, bool) {
 	s.mu.Lock()
@@ -149,6 +195,13 @@ func (s *Scheduler) Run(ctx context.Context) {
 	for {
 		if ctx.Err() != nil {
 			return
+		}
+		if s.Paused() {
+			// 暂停期间只等唤醒信号，恢复时由 SetPaused 重新排程。
+			if !waitFor(timer, 0, s.wake, ctx) {
+				return
+			}
+			continue
 		}
 		now := s.clk.Now()
 		e, ok := s.earliest()
@@ -238,8 +291,10 @@ func (s *Scheduler) fire(ctx context.Context, e *entry, scheduled, fired time.Ti
 	}
 	next := nextFire(e.sched, base)
 
-	params, err := e.task.RunParams()
-	if err != nil {
+	if s.Paused() {
+		// 等待目标时刻期间被暂停：本次触发不发出，只排下一次。
+		log.Printf("调度已暂停，跳过任务 %s（%s）的本次触发", e.task.Describe.Name, e.task.ID)
+	} else if params, err := e.task.RunParams(); err != nil {
 		log.Printf("任务 %s（%s）本次触发跳过: %v", e.task.Describe.Name, e.task.ID, err)
 	} else if !s.markBusy(e.task.ID) {
 		log.Printf("任务 %s（%s）上一次运行尚未结束，跳过本次触发", e.task.Describe.Name, e.task.ID)

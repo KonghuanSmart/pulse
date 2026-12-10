@@ -18,7 +18,14 @@ import (
 // shutdownGrace 是退出时等待 serve 子进程的总预算。
 const shutdownGrace = 10 * time.Second
 
-var mainWindow *mygo.Window
+var (
+	mainWindow *mygo.Window
+	// quitting 标记退出流程已经开始：只有托盘菜单的「退出」或系统结束会话才真正结束进程，
+	// 用户点关闭按钮只把窗口收进托盘。主线程访问。
+	quitting bool
+	// hideHintShown 记录「已最小化到托盘」提示已经弹过。主线程访问。
+	hideHintShown bool
+)
 
 func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
@@ -81,6 +88,8 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		// 先标记退出，主窗口的关闭拦截就不会把窗口收进托盘。
+		quitting = true
 		// 先停调度、采样与目录监听，再同步关掉所有 serve 子进程。
 		// quit 监听器返回后进程可能立即结束，清理必须在监听器里做完。
 		cancel()
@@ -101,6 +110,21 @@ func main() {
 			StateKey:  "main",
 			URL:       "/",
 		})
+		if startTray(ctx, core) != nil {
+			// 有托盘才拦截关闭：点关闭按钮只把窗口收进托盘，退出走托盘菜单。
+			mainWindow.OnClose(func(e *mygo.CloseEvent) {
+				if quitting {
+					return
+				}
+				e.PreventDefault()
+				mainWindow.Hide()
+				if hideHintShown {
+					return
+				}
+				hideHintShown = true
+				go showTrayHint()
+			})
+		}
 
 		dispatch.Start(ctx)
 		go sched.Run(ctx)

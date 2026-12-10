@@ -425,6 +425,46 @@ func (c *Core) Syncing() bool { return c.syncing.Load() }
 
 func (c *Core) NextFire(taskID string) (time.Time, bool) { return c.sched.NextFire(taskID) }
 
+// ScheduleNext 返回最近的下一次调度触发时刻与任务名。
+func (c *Core) ScheduleNext() (time.Time, string, bool) { return c.sched.Next() }
+
+// SetPaused 切换全局调度开关：暂停后 cron 不再触发新运行，手动运行不受影响。
+func (c *Core) SetPaused(paused bool) {
+	c.sched.SetPaused(paused)
+	if paused {
+		log.Printf("全局调度已暂停，cron 不再触发新运行")
+	} else {
+		log.Printf("全局调度已恢复，按当前时刻重新排程")
+	}
+	c.emitTasks(ReasonPause)
+}
+
+// Paused 报告全局调度是否暂停。
+func (c *Core) Paused() bool { return c.sched.Paused() }
+
+// TodayRuns 统计今日运行记录的成功与失败条数；跳过的记录两边都不算。
+func (c *Core) TodayRuns() (ok int, fail int, err error) {
+	records, err := c.runner.History().List()
+	if err != nil {
+		return 0, 0, err
+	}
+	now := time.Now()
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local).UnixMilli()
+	for _, rec := range records {
+		if rec.FiredMs < start {
+			continue
+		}
+		switch rec.Status {
+		case runner.StatusOK:
+			ok++
+		case runner.StatusSkipped:
+		default:
+			fail++
+		}
+	}
+	return ok, fail, nil
+}
+
 // AllRecords 返回全部运行记录（按写入顺序）。
 func (c *Core) AllRecords() ([]runner.RunRecord, error) { return c.runner.History().List() }
 

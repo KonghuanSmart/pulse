@@ -165,7 +165,6 @@ html, body {
   padding: 1px 5px;
   border-radius: var(--r-xs);
 }
-.brand-desc { font-size: 11px; color: var(--kumo-ink-muted); }
 
 .nav-list {
   display: flex;
@@ -310,7 +309,6 @@ html, body {
   color: var(--kumo-ink-strong);
   letter-spacing: -0.01em;
 }
-.page-subtitle { margin: 0; font-size: 12px; color: var(--kumo-ink-muted); }
 .page-actions { display: flex; align-items: center; gap: 10px; }
 
 .page-scroll {
@@ -1613,7 +1611,6 @@ html, body {
 .settings-section-head {
   display: flex;
   flex-direction: column;
-  gap: 4px;
   border-bottom: 1px solid var(--kumo-hairline);
   padding-bottom: 12px;
 }
@@ -1626,7 +1623,6 @@ html, body {
   align-items: center;
   gap: 8px;
 }
-.settings-section-desc { font-size: 13px; color: var(--kumo-ink-muted); }
 
 .chips-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .chip-btn {
@@ -1695,6 +1691,16 @@ html, body {
 .banner-main { display: inline-flex; align-items: flex-start; gap: 8px; }
 .banner-main .status-dot { margin-top: 7px; }
 .banner-danger { background: var(--kumo-danger-bg); border-color: var(--kumo-danger-bd); color: var(--kumo-danger); }
+.banner-warn { background: var(--kumo-warn-bg); border-color: var(--kumo-warn-bd); color: var(--kumo-warn); }
+
+/* 全局调度暂停时横贯主工作区顶部的状态条 */
+.tray-pause-banner {
+  flex-shrink: 0;
+  padding: 8px 28px;
+  border-radius: 0;
+  border-width: 0 0 1px;
+  font-size: 12px;
+}
 
 .detail-section { display: flex; flex-direction: column; gap: 10px; }
 .section-kicker { font-size: 13px; font-weight: 600; color: var(--kumo-ink-strong); margin: 0; }

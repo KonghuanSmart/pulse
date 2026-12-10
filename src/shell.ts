@@ -8,7 +8,6 @@ export const SHELL_HTML = `
         </div>
         <div class="brand-info">
           <div class="brand-title">pulse<span class="brand-version">v2.0</span></div>
-          <div class="brand-desc">毫秒级高精调度中枢</div>
         </div>
       </div>
 
@@ -50,12 +49,15 @@ export const SHELL_HTML = `
 
     <!-- 主工作区 -->
     <main class="main-area">
+      <div class="banner banner-warn tray-pause-banner" id="pause-banner" role="status" style="display:none">
+        <span class="banner-main"><span class="status-dot warn"></span><span>调度已暂停 · cron 不再触发新运行（可从托盘菜单恢复）</span></span>
+      </div>
+
       <!-- 1. 任务运控 -->
       <section class="page active" id="page-tasks" aria-label="任务运控">
         <header class="page-header">
           <div class="page-header-lead">
             <h1 class="page-title">任务运控中心</h1>
-            <p class="page-subtitle">按 Cron 秒级触发 · Lua 脚本与已编译 Executable · NTP 多轮滤波压低抖动</p>
           </div>
           <div class="page-actions">
             <button class="btn btn-primary" id="btn-open-add" type="button">
@@ -156,7 +158,6 @@ export const SHELL_HTML = `
         <header class="page-header">
           <div class="page-header-lead">
             <h1 class="page-title">执行时序与日志工作台</h1>
-            <p class="page-subtitle">毫秒级触发点实测回报 · 标准输出与标准错误实时流</p>
           </div>
           <div class="page-actions">
             <span class="muted" id="log-active-hint" style="display:none;font-size:12px">运行进行中，结束后才能清空</span>
@@ -206,7 +207,6 @@ export const SHELL_HTML = `
         <header class="page-header">
           <div class="page-header-lead">
             <h1 class="page-title">高精授时与时钟对齐</h1>
-            <p class="page-subtitle">多轮多源连续 NTP 采样 · 消除本机时钟漂移 · 为毫秒级触发提供基准时钟</p>
           </div>
           <div class="page-actions">
             <button class="btn btn-primary" id="btn-calibrate" type="button">
@@ -308,7 +308,6 @@ export const SHELL_HTML = `
         <header class="page-header">
           <div class="page-header-lead">
             <h1 class="page-title">系统调度与授时配置</h1>
-            <p class="page-subtitle">任务发现目录、日志生命周期管理与 NTP 校准集群</p>
           </div>
           <div class="page-actions">
             <button class="btn btn-sm" id="btn-reset-default" type="button">恢复默认配置</button>
@@ -320,7 +319,6 @@ export const SHELL_HTML = `
             <div class="settings-section-card">
               <div class="settings-section-head">
                 <h2 class="settings-section-title">任务发现与日志保留</h2>
-                <span class="settings-section-desc">配置本地任务文件扫描源路径及运行记录保存期限</span>
               </div>
 
               <div class="field">
@@ -344,7 +342,6 @@ export const SHELL_HTML = `
             <div class="settings-section-card">
               <div class="settings-section-head">
                 <h2 class="settings-section-title">NTP 授时同步策略</h2>
-                <span class="settings-section-desc">设定自动周期采样频次及默认参考源集群</span>
               </div>
 
               <div class="field">

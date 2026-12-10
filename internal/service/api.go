@@ -26,6 +26,7 @@ func (p *Pulse) ListTasks() (TaskList, error) {
 	list := TaskList{
 		RunningCount: c.RunningCount(),
 		Syncing:      c.Syncing(),
+		Paused:       c.Paused(),
 		ScanError:    c.SyncError(),
 	}
 	rows, err := c.taskRows()

@@ -5,7 +5,7 @@ import { bind, event } from "mygo-runtime";
 // ---- Types ----
 
 /** ChangeReason 是任务列表变化的原因。 */
-export type ChangeReason = "scan" | "registry" | "run" | "serve" | "settings";
+export type ChangeReason = "scan" | "registry" | "run" | "serve" | "settings" | "pause";
 
 export interface ClockChangedEvent {
   at: number;
@@ -40,6 +40,12 @@ export interface LogLineView {
 }
 
 export type Mode = string;
+
+/** PageRequestedEvent 是托盘菜单请求的页面切换。 */
+export interface PageRequestedEvent {
+  at: number;
+  page: string;
+}
 
 export interface ParamRow {
   key: string;
@@ -161,6 +167,7 @@ export interface TaskList {
   tasks: TaskRow[];
   runningCount: number;
   syncing: boolean;
+  paused: boolean;
   scanError?: string;
   historyError?: string;
 }
@@ -252,4 +259,6 @@ export const events = {
   clockChanged: event<ClockChangedEvent>("clock-changed"),
   /** SettingsChanged 在设置写盘后推给页面。 */
   settingsChanged: event<SettingsChangedEvent>("settings-changed"),
+  /** PageRequested 在托盘菜单要求页面跳转时推给页面。 */
+  pageRequested: event<PageRequestedEvent>("page-requested"),
 } as const;
