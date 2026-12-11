@@ -7,7 +7,6 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
@@ -124,8 +123,8 @@ func (a *App) detailBody(c *ui.Context, tk *theme.Tokens) {
 			},
 			Variant: nav.TabsSquare,
 		}, func(i int) {
-			layout.ScrollArea(c, layout.ScrollAreaProps{Fade: true}, func() {
-				ui.Column(c).Children(func() {
+			ui.Scroll(c).ScrollbarInsets(4, 0, 4, 0).Height(detailBodyHeight).AlignSelf(ui.Stretch).Children(func() {
+				ui.Column(c).Padding(2, 12, 2, 0).Children(func() {
 					switch i {
 					case 1:
 						a.detailSchedule(c, tk)
@@ -135,7 +134,7 @@ func (a *App) detailBody(c *ui.Context, tk *theme.Tokens) {
 						a.detailOverview(c, tk)
 					}
 				})
-			}).Height(detailBodyHeight).AlignSelf(ui.Stretch)
+			})
 		})
 		a.detailFooter(c, tk)
 	})

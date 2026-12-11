@@ -8,7 +8,6 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"pulse/internal/service"
@@ -68,7 +67,7 @@ func (p *Page) View(c *ui.Context) {
 	tk := theme.TokensOf(c)
 	_, f := p.draft()
 	p.header(c, tk)
-	layout.ScrollArea(c, layout.ScrollAreaProps{Fade: true}, func() {
+	ui.Scroll(c).ScrollbarInsets(6, 2, 6, 0).Grow(1).Basis(0).MinHeight(0).Children(func() {
 		ui.Column(c).Padding(20, 28, 20, 28).Children(func() {
 			ui.Column(c).MaxWidth(820).Gap(20).Children(func() {
 				p.discoveryCard(c, tk, f)
@@ -76,7 +75,7 @@ func (p *Page) View(c *ui.Context) {
 				p.dock(c, tk, f)
 			})
 		})
-	}).Grow(1).Basis(0).MinHeight(0)
+	})
 }
 
 func (p *Page) apply(view service.SettingsView, force bool) {

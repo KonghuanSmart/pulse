@@ -8,7 +8,6 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"pulse/internal/luaexec"
@@ -69,7 +68,11 @@ func (p *Page) railHead(c *ui.Context, tk *theme.Tokens) {
 			ui.Text(c, "还没有任务").FontSize(12).TextColor(tk.TextTertiary).SingleLine()
 			return
 		}
-		options := make([]field.SelectOption, 0, len(p.tasks))
+		options := make([]field.SelectOption, 0, len(p.tasks)+1)
+		options = append(options, field.SelectOption{
+			Value: "",
+			Label: "全部任务",
+		})
 		for _, t := range p.tasks {
 			options = append(options, field.SelectOption{
 				Value: t.ID,
@@ -87,13 +90,15 @@ func (p *Page) railHead(c *ui.Context, tk *theme.Tokens) {
 }
 
 func (p *Page) runStream(c *ui.Context, tk *theme.Tokens) {
-	area := layout.ScrollArea(c, layout.ScrollAreaProps{Fade: true}, func() {
-		list := ui.Column(c).Padding(6).Gap(4).AlignItems(ui.Stretch)
+	ui.Scroll(c).ScrollbarInsets(6, 1, 6, 0).Grow(1).Basis(0).MinHeight(0).Children(func() {
+		list := ui.Column(c).Padding(6, 10, 6, 6).Gap(4).AlignItems(ui.Stretch)
 		list.Children(func() {
 			if len(p.runs) == 0 {
-				message := "该任务暂无历史运行记录"
+				message := "暂无历史运行记录"
 				if len(p.tasks) == 0 {
 					message = "还没有任务"
+				} else if p.taskID != "" {
+					message = "该任务暂无历史运行记录"
 				}
 				ui.Text(c, message).FontSize(12).TextColor(tk.TextTertiary).
 					Padding(24, 0).SingleLine()
@@ -104,7 +109,6 @@ func (p *Page) runStream(c *ui.Context, tk *theme.Tokens) {
 			}
 		})
 	})
-	area.Grow(1).Basis(0).MinHeight(0)
 }
 
 func (p *Page) runCard(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
@@ -113,8 +117,9 @@ func (p *Page) runCard(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
 	if active {
 		bg, border = tk.PrimaryFillTertiary, tk.PrimaryBorder
 	}
-	card := ui.ButtonBase(c.Key(r.ID)).Label(r.Time+" "+runLabel(r)).Column().
-		Padding(10, 12).Gap(6).Radius(tk.BorderRadius).Border(1, border).
+	taskName := runTaskLabel(&r)
+	card := ui.ButtonBase(c.Key(r.ID)).Label(taskName+" "+r.Time+" "+runLabel(r)).Column().
+		Padding(10, 12).Gap(4).Radius(tk.BorderRadius).Border(1, border).
 		Background(bg).AlignItems(ui.Stretch).AlignSelf(ui.Stretch).Cursor(ui.CursorPointer)
 	if !active && card.Hovered() {
 		card.Background(tk.FillTertiary)
@@ -125,24 +130,26 @@ func (p *Page) runCard(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
 				Background(tk.Primary).IgnoreInput(true)
 		}
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			ui.Text(c, r.Time).Font("monospace").FontFeatures("tnum").
-				FontSize(12).FontWeight(600).TextColor(tk.Text).SingleLine()
+			ui.Text(c, taskName).FontSize(13).FontWeight(600).TextColor(tk.Text).
+				Grow(1).Basis(0).MinWidth(0).SingleLine()
 			statusTag(c, r)
 		})
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).MinWidth(0).Children(func() {
-				modeTag(c, tk, r.Mode)
-				meta := "定时脉冲 · " + r.Duration
-				if r.Manual {
-					meta = "手动触发 · " + r.Duration
-				}
-				ui.Text(c, meta).FontSize(12).TextColor(tk.TextTertiary).SingleLine().MinWidth(0)
-			})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+			ui.Text(c, r.Time).Font("monospace").FontFeatures("tnum").
+				FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 			if r.SkewMs != nil {
 				ui.Text(c, "Δ "+signed(*r.SkewMs)+"ms").Font("monospace").
 					FontFeatures("tnum").FontSize(11).FontWeight(500).
 					TextColor(tk.Primary).Shrink(0).SingleLine()
 			}
+		})
+		ui.Row(c).Gap(6).AlignItems(ui.Center).MinWidth(0).Children(func() {
+			modeTag(c, tk, r.Mode)
+			meta := "定时脉冲 · " + r.Duration
+			if r.Manual {
+				meta = "手动触发 · " + r.Duration
+			}
+			ui.Text(c, meta).FontSize(12).TextColor(tk.TextTertiary).SingleLine().MinWidth(0)
 		})
 	})
 	if card.Clicked() {

@@ -2,6 +2,7 @@ package nativeui
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -32,7 +33,8 @@ type qrGate struct {
 	open    bool
 }
 
-func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) {
+// adopt 用新的运行列表与任务名刷新扫码状态，报告有没有要重画的变化。
+func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) bool {
 	names := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		names[t.ID] = t.Name
@@ -53,16 +55,23 @@ func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) {
 			qr:     *r.QR,
 		})
 	}
+	changed := !slices.Equal(s.entries, entries)
 	s.entries = entries
 	if !s.has(s.focus) {
-		s.focus = ""
+		next := ""
 		if e := s.firstWaiting(); e != nil {
-			s.focus = e.runID
+			next = e.runID
+		}
+		if next != s.focus {
+			s.focus = next
+			changed = true
 		}
 	}
-	if s.focus == "" {
+	if s.focus == "" && s.open {
 		s.open = false
+		changed = true
 	}
+	return changed
 }
 
 func (s *qrGate) has(runID string) bool {

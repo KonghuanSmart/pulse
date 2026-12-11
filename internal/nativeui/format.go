@@ -139,8 +139,7 @@ func statusDot(c *ui.Context, tk *theme.Tokens, t tone) ui.Element {
 	color := toneColor(tk, t)
 	dot := ui.Box(c).Size(7, 7).Radius(4).Shrink(0).Background(color)
 	if t == toneRun {
-		p := dot.Loop("beacon", 1600*time.Millisecond, ui.EaseOut)
-		dot.Shadow(0, 0, 0, 3+2*p, color.Alpha(0.28*(1-p)))
+		dot.Shadow(0, 0, 0, 3, color.Alpha(0.28))
 	}
 	return dot
 }

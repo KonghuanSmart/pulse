@@ -39,8 +39,12 @@ type ParamRow struct {
 }
 
 type TaskRow struct {
-	ID           string     `json:"id"`
-	Name         string     `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Script 是脚本库里的 script-id：同一个值的任务共用一份脚本（源任务与克隆体）。
+	Script string `json:"script"`
+	// ScriptPath 是共用脚本的路径，脚本库不在扫描目录里，界面只能从这里拿到它。
+	ScriptPath   string     `json:"scriptPath"`
 	Cron         string     `json:"cron"`
 	Enabled      bool       `json:"enabled"`
 	Running      bool       `json:"running"`
@@ -91,8 +95,11 @@ type RunQRRow struct {
 }
 
 type RunRow struct {
-	ID          string    `json:"id"`
-	TaskID      string    `json:"taskId"`
+	ID     string `json:"id"`
+	TaskID string `json:"taskId"`
+	// TaskName 是这条运行所属任务的显示名；任务已被删除时退回任务 id，
+	// 保证历史记录仍然读得懂。
+	TaskName    string    `json:"taskName"`
 	Mode        string    `json:"mode"`
 	Status      Status    `json:"status"`
 	StatusText  string    `json:"statusText"`
@@ -273,6 +280,8 @@ func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running m
 	row := TaskRow{
 		ID:          tk.ID,
 		Name:        tk.Name(),
+		Script:      tk.Script,
+		ScriptPath:  tk.Path,
 		Cron:        tk.Cron(),
 		Enabled:     tk.Enabled,
 		Running:     running[tk.ID],
@@ -350,12 +359,13 @@ func waitingStatusText(qr *RunQRRow) string {
 
 // activeRunRow 把一次活动运行整理成运行列表的一行：等扫码的运行按二维码阶段改文案，
 // 但仍是活动运行，Status、Active 与计时口径都不变。
-func activeRunRow(run *ActiveRun) RunRow {
+func activeRunRow(run *ActiveRun, taskName string) RunRow {
 	fired := run.Started.UnixMilli()
 	qr := run.QR()
 	return RunRow{
 		ID:          run.RunID,
 		TaskID:      run.TaskID,
+		TaskName:    taskName,
 		Mode:        modeLabel(runner.ModeLua),
 		Status:      StatusRunning,
 		StatusText:  waitingStatusText(qr),
@@ -370,10 +380,11 @@ func activeRunRow(run *ActiveRun) RunRow {
 	}
 }
 
-func recordRow(rec runner.RunRecord) RunRow {
+func recordRow(rec runner.RunRecord, taskName string) RunRow {
 	row := RunRow{
 		ID:          rec.RunID,
 		TaskID:      rec.TaskID,
+		TaskName:    taskName,
 		Mode:        modeLabel(rec.Mode),
 		Status:      statusOf(rec),
 		StatusText:  statusText(rec),
@@ -402,12 +413,32 @@ func modeLabel(mode string) string {
 	return mode
 }
 
+// taskNames 返回任务 ID → 显示名，用于给运行记录补任务名。
+func (c *Core) taskNames() map[string]string {
+	tasks := c.Tasks()
+	names := make(map[string]string, len(tasks))
+	for _, tk := range tasks {
+		names[tk.ID] = tk.Name()
+	}
+	return names
+}
+
+// runTaskName 返回运行所属的任务名；任务已被删除时退回 taskID。
+func runTaskName(names map[string]string, taskID string) string {
+	if name := names[taskID]; name != "" {
+		return name
+	}
+	return taskID
+}
+
 // runRows 返回运行列表：正在进行的运行在最前，其余按最新优先排列。
+// 每条运行都带上任务名：日志与运行记录按 taskID 分目录，同一脚本的多个任务靠它区分。
 func (c *Core) runRows(taskID string, limit int) ([]RunRow, error) {
 	records, err := c.AllRecords()
 	if err != nil {
 		return nil, err
 	}
+	names := c.taskNames()
 	active := c.ActiveRuns()
 	sort.Slice(active, func(i, j int) bool { return active[i].Started.After(active[j].Started) })
 
@@ -416,7 +447,7 @@ func (c *Core) runRows(taskID string, limit int) ([]RunRow, error) {
 		if taskID != "" && run.TaskID != taskID {
 			continue
 		}
-		out = append(out, activeRunRow(run))
+		out = append(out, activeRunRow(run, runTaskName(names, run.TaskID)))
 	}
 	for i := len(records) - 1; i >= 0; i-- {
 		rec := records[i]
@@ -426,7 +457,7 @@ func (c *Core) runRows(taskID string, limit int) ([]RunRow, error) {
 		if limit > 0 && len(out) >= limit {
 			break
 		}
-		out = append(out, recordRow(rec))
+		out = append(out, recordRow(rec, runTaskName(names, rec.TaskID)))
 	}
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]

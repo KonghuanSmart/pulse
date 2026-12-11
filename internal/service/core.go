@@ -9,10 +9,12 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"pulse/internal/clock"
 	"pulse/internal/luaexec"
@@ -35,10 +37,10 @@ const (
 	runDrainPoll = 20 * time.Millisecond
 )
 
-// taskEntryTemplate 是新建任务时写入的入口脚本模板：能直接运行，并说明调度与参数
-// 都配置在同目录的 task.json 里。
+// taskEntryTemplate 是新建任务时写入脚本库的入口脚本模板：能直接运行，并说明调度与
+// 参数都配置在任务目录的 task.json 里。
 const taskEntryTemplate = `-- pulse 任务入口脚本：业务逻辑直接写在这里。
--- 调度（cron）、超时与运行参数配置在同目录的 task.json 里，改本文件的头部注释不再生效。
+-- 调度（cron）、超时与运行参数配置在任务目录的 task.json 里，改本文件的头部注释不再生效。
 pulse.log("pulse 任务已就绪")
 `
 
@@ -717,9 +719,9 @@ func (c *Core) SaveTask(edit TaskEdit) error {
 	return c.Reload()
 }
 
-// CreateTask 新建一个任务：先生成 id，再建 tasks/<id>/ 并写入入口脚本模板与
-// task.json，重新扫描后返回新任务。任务名只写进 task.json，不再用作目录名；
-// cron 是用户这次填写的调度。
+// CreateTask 新建一个任务：先生成 id，再往脚本库写入口脚本模板、建 tasks/<id>/
+// 并写入指向该脚本的 task.json，重新扫描后返回新任务。任务名只写进 task.json，
+// 不再用作目录名；cron 是用户这次填写的调度。
 func (c *Core) CreateTask(name, cron string) (task.Task, error) {
 	enabled := true
 	file := task.File{
@@ -734,6 +736,7 @@ func (c *Core) CreateTask(name, cron string) (task.Task, error) {
 		return task.Task{}, err
 	}
 	file.ID = id
+	file.Script = id
 	if err := file.Validate(); err != nil {
 		return task.Task{}, err
 	}
@@ -743,8 +746,9 @@ func (c *Core) CreateTask(name, cron string) (task.Task, error) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return task.Task{}, fmt.Errorf("检查任务目录 %s 失败: %w", dir, err)
 	}
-	if err := writeNewTask(dir, file); err != nil {
+	if err := c.writeNewTask(dir, file); err != nil {
 		os.RemoveAll(dir)
+		os.RemoveAll(c.store.ScriptDir(id))
 		return task.Task{}, err
 	}
 	if err := c.Reload(); err != nil {
@@ -757,12 +761,113 @@ func (c *Core) CreateTask(name, cron string) (task.Task, error) {
 	return tk, nil
 }
 
-// writeNewTask 创建一个任务目录的内容；失败时由调用方清掉半成品目录。
-func writeNewTask(dir string, file task.File) error {
+// CloneTask 用源任务的脚本与声明克隆出一个新任务：脚本库里只有一份脚本，克隆体
+// 只复制 task.json 里的声明（参数声明、说明、cron、超时）与本次填写的参数值，默认启用。
+// name 留空时按「源名称 2」「源名称 3」……自动命名。
+func (c *Core) CloneTask(sourceID, name string, values map[string]string) (task.Task, error) {
+	src, ok := c.Task(sourceID)
+	if !ok {
+		return task.Task{}, fmt.Errorf("任务 %s 不存在", sourceID)
+	}
+	if src.Unavailable != "" {
+		return task.Task{}, fmt.Errorf("任务 %s 当前不可用，不能克隆: %s", sourceID, src.Unavailable)
+	}
+	if src.Script == "" || !task.PathExists(src.Path) {
+		return task.Task{}, fmt.Errorf("任务 %s 没有可用的脚本，不能克隆", sourceID)
+	}
+
+	spec := src.Spec
+	spec.Params = append([]task.Param(nil), src.Spec.Params...)
+	spec.Name = strings.TrimSpace(name)
+	if spec.Name == "" {
+		auto, err := c.autoCloneName(src.Name())
+		if err != nil {
+			return task.Task{}, err
+		}
+		spec.Name = auto
+	}
+	vals, err := task.ValidateValues(spec, values)
+	if err != nil {
+		return task.Task{}, fmt.Errorf("克隆任务 %s 的参数校验失败: %w", sourceID, err)
+	}
+
+	id, err := task.NewID(func(id string) bool {
+		if _, taken := c.Task(id); taken {
+			return true
+		}
+		_, err := os.Lstat(filepath.Join(c.Settings().ScanDir, id))
+		return err == nil
+	})
+	if err != nil {
+		return task.Task{}, err
+	}
+	enabled := true
+	file := task.File{
+		ID:      id,
+		Script:  src.Script,
+		Spec:    spec,
+		Enabled: &enabled,
+		Values:  vals,
+	}
+	if err := file.Validate(); err != nil {
+		return task.Task{}, err
+	}
+
+	dir := filepath.Join(c.Settings().ScanDir, id)
+	if _, err := os.Lstat(dir); err == nil {
+		return task.Task{}, fmt.Errorf("任务目录 %s 已存在，请先清理它再试", dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return task.Task{}, fmt.Errorf("检查任务目录 %s 失败: %w", dir, err)
+	}
+	if err := c.store.CreateTaskDir(dir, file); err != nil {
+		os.RemoveAll(dir)
+		return task.Task{}, err
+	}
+	if err := c.Reload(); err != nil {
+		return task.Task{}, err
+	}
+	tk, ok := c.Task(id)
+	if !ok {
+		return task.Task{}, fmt.Errorf("克隆任务 %s 后重新扫描没有找到它", spec.Name)
+	}
+	return tk, nil
+}
+
+// autoCloneName 给没填名字的克隆体起名「源名称 2」「源名称 3」……，跳过已被占用的名字。
+func (c *Core) autoCloneName(base string) (string, error) {
+	tasks := c.Tasks()
+	used := make(map[string]bool, len(tasks))
+	for _, tk := range tasks {
+		used[tk.Name()] = true
+	}
+	for n := 2; n <= 99; n++ {
+		if name := numberedName(base, n); !used[name] {
+			return name, nil
+		}
+	}
+	return "", fmt.Errorf("自动命名失败：%s 的克隆体已经排到 99 个，请手动填写任务名", base)
+}
+
+// numberedName 把任务名加上序号；原名过长时截断，保证加上序号后仍不超过任务名的
+// 长度上限（见 task.Spec.Validate）。
+func numberedName(base string, n int) string {
+	suffix := " " + strconv.Itoa(n)
+	runes := []rune(base)
+	if limit := 64 - utf8.RuneCountInString(suffix); len(runes) > limit {
+		runes = runes[:limit]
+	}
+	return string(runes) + suffix
+}
+
+// writeNewTask 创建一个任务目录与脚本库里的入口脚本；失败时由调用方清掉半成品。
+func (c *Core) writeNewTask(dir string, file task.File) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("创建任务目录 %s 失败: %w", dir, err)
 	}
-	entry := task.EntryPath(dir)
+	entry := c.store.ScriptPath(file.Script)
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		return fmt.Errorf("创建脚本目录 %s 失败: %w", filepath.Dir(entry), err)
+	}
 	if err := os.WriteFile(entry, []byte(taskEntryTemplate), 0o644); err != nil {
 		return fmt.Errorf("写入入口脚本 %s 失败: %w", entry, err)
 	}

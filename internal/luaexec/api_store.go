@@ -138,15 +138,20 @@ func (rt *taskRuntime) luaStoreDel(l *lua.LState) int {
 	return 0
 }
 
-// scriptDir 返回脚本所在目录：相对路径与外部命令的工作目录都以它为基准。
+// scriptDir 返回本次运行的工作目录：相对路径与外部命令的工作目录都以它为基准。
+// 脚本库与任务目录是两处，运行器会把任务目录作为 WorkDir 传进来；
+// 没传时退回脚本所在目录。
 func (rt *taskRuntime) scriptDir() string {
+	if rt.workDir != "" {
+		return rt.workDir
+	}
 	if rt.path == "" {
 		return ""
 	}
 	return filepath.Dir(rt.path)
 }
 
-// resolvePath 把脚本里写的路径解析成绝对路径：相对路径以脚本所在目录为基准。
+// resolvePath 把脚本里写的路径解析成绝对路径：相对路径以工作目录为基准。
 func (rt *taskRuntime) resolvePath(path string) string {
 	if filepath.IsAbs(path) {
 		return path

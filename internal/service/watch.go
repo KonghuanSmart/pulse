@@ -29,7 +29,7 @@ func (c *Core) watch(ctx context.Context) {
 
 	for {
 		current := c.Settings().ScanDir
-		now := captureDir(current)
+		now := c.captureDir(current)
 		switch {
 		case !started || current != dir:
 			started, dir, sig = true, current, now
@@ -62,8 +62,13 @@ func (c *Core) watch(ctx context.Context) {
 }
 
 // captureDir 返回扫描目录下任务文件的签名：路径 → 大小与修改时间。
-func captureDir(dir string) map[string]string {
-	return task.Signature(dir)
+// 脚本库一起看：脚本被删或补回来时，任务的可用性会跟着变。
+func (c *Core) captureDir(dir string) map[string]string {
+	sig := task.Signature(dir)
+	for path, stamp := range task.Signature(c.store.ScriptsDir()) {
+		sig["scripts/"+path] = stamp
+	}
+	return sig
 }
 
 func sameSignature(a, b map[string]string) bool {

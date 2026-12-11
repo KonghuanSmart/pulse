@@ -9,13 +9,25 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/choice"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
-	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
+var terminalDarkTheme = func() *ui.Theme {
+	tk := theme.Default().Tokens(true)
+	th := *theme.Default().Theme(true)
+	th.ScrollbarStyle = ui.ScrollbarStyle{
+		TrackWidth: 12,
+		ThumbWidth: 6,
+		MinLength:  36,
+		Thumb:      tk.Text.Alpha(0.22),
+		Hover:      tk.Text.Alpha(0.38),
+		Active:     tk.Text.Alpha(0.54),
+	}
+	return &th
+}()
+
 func (p *Page) terminal(c *ui.Context) {
-	dark := theme.Default().Theme(true)
-	station := ui.Themed(c, dark).Grow(1).Basis(0).MinWidth(0).Radius(12).Clip().
+	station := ui.Themed(c, terminalDarkTheme).Grow(1).Basis(0).MinWidth(0).Radius(12).Clip().
 		Background(theme.Default().Tokens(true).BgLayout).AlignItems(ui.Stretch)
 	station.Children(func() {
 		tk := theme.TokensOf(c)
@@ -37,12 +49,12 @@ func (p *Page) chrome(c *ui.Context, tk *theme.Tokens) {
 				ui.Box(c).Size(10, 10).Radius(5).Background(ui.RGB(245, 158, 11))
 				ui.Box(c).Size(10, 10).Radius(5).Background(ui.RGB(16, 185, 129))
 			})
-			runID := "—"
+			runTitle := "—"
 			if run := p.selectedRun(); run != nil {
-				runID = run.ID
+				runTitle = runTaskLabel(run) + " · " + run.ID
 			}
 			ui.Box(c).Grow(1).Basis(0).MinWidth(0).Children(func() {
-				ui.Text(c, runID).Font("monospace").FontSize(13).FontWeight(600).
+				ui.Text(c, runTitle).Font("monospace").FontSize(13).FontWeight(600).
 					TextColor(tk.Text).SingleLine()
 			})
 		})
@@ -150,7 +162,8 @@ func (p *Page) console(c *ui.Context, tk *theme.Tokens) {
 	rows := make([]rowRef, 0, end-start+2)
 	bottom := offs[len(p.view)] - offs[end]
 
-	area := layout.ScrollArea(c, layout.ScrollAreaProps{State: &p.scroll}, func() {
+	area := ui.Scroll(c).TrackScroll(&p.scroll).ScrollbarInsets(6, 2, 6, 0).Grow(1).Basis(0).MinHeight(0)
+	area.Children(func() {
 		content := ui.Column(c).Gap(0).AlignItems(ui.Stretch)
 		content.Children(func() {
 			if top := offs[start]; top > 0 {
@@ -165,7 +178,6 @@ func (p *Page) console(c *ui.Context, tk *theme.Tokens) {
 			}
 		})
 	})
-	area.Grow(1).Basis(0).MinHeight(0)
 
 	measured := false
 	for _, row := range rows {
@@ -307,14 +319,14 @@ func (p *Page) loadEarlier() {
 		anchor = p.view[indexAt(p.offsets(), p.scroll.Y)].no
 	}
 	next := min(windowMax, max(p.windowLimit*2, windowBase*2))
-	taskID, runID := p.taskID, p.runID
+	filterTaskID, runTaskID, runID := p.taskID, p.selectedRunTaskID(), p.runID
 	p.windowLimit = next
 	p.loadBusy = true
 	go func() {
-		data, err := p.dep.OutputWindow(taskID, runID, next)
+		data, err := p.dep.OutputWindow(runTaskID, runID, next)
 		mygo.RunOnMain(func() {
 			p.loadBusy = false
-			if p.staleOutput(taskID, runID, next) {
+			if p.staleOutput(filterTaskID, runID, next) {
 				p.dep.Invalidate()
 				return
 			}

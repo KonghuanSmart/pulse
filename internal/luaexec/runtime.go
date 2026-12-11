@@ -35,6 +35,9 @@ type Request struct {
 	TaskID string
 	// ScriptPath 是 .lua 任务文件路径。
 	ScriptPath string
+	// WorkDir 是 pulse.fs 相对路径与 pulse.exec.run 工作目录的基准，
+	// 通常是任务目录而不是脚本所在目录（脚本放在共用的脚本库里）。为空时退回脚本所在目录。
+	WorkDir string
 	// RunID 与 TargetMs 暴露为 pulse.run_id / pulse.target_ms。
 	RunID    string
 	TargetMs int64
@@ -140,6 +143,7 @@ type taskRuntime struct {
 
 	mu      sync.Mutex
 	path    string
+	workDir string
 	l       *lua.LState
 	pulse   *lua.LTable
 	fn      *lua.LFunction
@@ -191,6 +195,8 @@ func (rt *taskRuntime) run(ctx context.Context, req Request) (res Result) {
 		started:  time.Now(),
 	}
 	rt.current = rc
+	// 脚本在脚本库、任务目录在别处：本次运行的工作目录基准由调用方给。
+	rt.workDir = req.WorkDir
 	res = Result{Status: StatusOK}
 	defer func() {
 		rt.current = nil

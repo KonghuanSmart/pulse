@@ -8,7 +8,7 @@ import (
 
 // FireRequest 是一次调度触发的输入，由 scheduler 构造。
 type FireRequest struct {
-	// Task 是这次运行的任务；Path 指向任务目录里的 app.lua。
+	// Task 是这次运行的任务；Path 指向脚本库里的 scripts/<script-id>/app.lua。
 	Task   task.Task
 	Meta   Meta
 	Params map[string]string

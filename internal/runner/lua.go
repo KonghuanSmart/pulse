@@ -56,6 +56,7 @@ func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err
 	result := r.lua.Run(runCtx, luaexec.Request{
 		TaskID:     meta.TaskID,
 		ScriptPath: req.Task.Path,
+		WorkDir:    req.Task.Dir,
 		RunID:      meta.RunID,
 		TargetMs:   meta.ScheduledMs,
 		Params:     req.Params,

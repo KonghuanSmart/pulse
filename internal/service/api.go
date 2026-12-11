@@ -62,7 +62,8 @@ func (p *Pulse) RunNow(id string) error { return p.core.RunNow(id) }
 func (p *Pulse) Stop(id string) { p.core.Stop(id) }
 
 // DeleteTask 彻底删除任务：先停掉运行，再依次清掉运行历史、日志目录、
-// 任务目录与任务数据，最后通知界面刷新。
+// 任务目录与任务数据，最后通知界面刷新。脚本库里已经没有别的任务引用的脚本
+// 一并删掉，还有任务在用时脚本留着。
 // 清理过程中的问题不阻断删除，汇总后返回。
 func (p *Pulse) DeleteTask(id string) error { return p.core.DeleteTask(id) }
 
@@ -76,6 +77,17 @@ func (p *Pulse) SaveTask(edit TaskEdit) error { return p.core.SaveTask(edit) }
 // task.json 写入新 id、名称与本次填写的 cron。
 func (p *Pulse) CreateTask(name, cron string) (TaskDetail, error) {
 	tk, err := p.core.CreateTask(name, cron)
+	if err != nil {
+		return TaskDetail{}, err
+	}
+	return p.GetTask(tk.ID, 0)
+}
+
+// CloneTask 用源任务的脚本与声明克隆出一个新任务并返回它的详情：脚本库里只有
+// 一份脚本，克隆体只复制参数声明、说明、cron、超时与本次填写的参数值，默认启用。
+// name 留空时按「源名称 2」「源名称 3」……自动命名。
+func (p *Pulse) CloneTask(sourceID, name string, values map[string]string) (TaskDetail, error) {
+	tk, err := p.core.CloneTask(sourceID, name, values)
 	if err != nil {
 		return TaskDetail{}, err
 	}

@@ -212,31 +212,15 @@ func (p *Page) refreshTasks() {
 				p.fail("刷新任务列表失败", err)
 			} else {
 				p.tasks = list.Tasks
-				p.keepTask()
 			}
 			p.dep.Invalidate()
 		})
 	}()
 }
 
-// keepTask 在还没选中任务时自动选第一个；已选中的任务（比如 Select 指定的）
-// 就算不在列表里也保持空态，不静默切到别的任务。
-func (p *Page) keepTask() {
-	if p.taskID != "" || len(p.tasks) == 0 {
-		return
-	}
-	p.taskID = p.tasks[0].ID
-	p.selectRun("")
-	p.forgetRuns()
-}
-
 // refreshRuns 按每秒节拍重拉运行列表：选中运行结束后状态能跟上，
-// 选中的运行不活动时也能发现新出现的运行。
+// 选中的运行不活动时也能发现新出现的运行。taskID 为空时拉取全部任务的运行。
 func (p *Page) refreshRuns() {
-	if p.taskID == "" {
-		p.runs, p.runsTask, p.runsOK = nil, "", true
-		return
-	}
 	if p.runsBusy {
 		return
 	}
@@ -326,13 +310,13 @@ func (p *Page) loadOutput(wholesale bool) {
 	if p.loadBusy || p.pollBusy || p.runID == "" {
 		return
 	}
-	taskID, runID, limit := p.taskID, p.runID, p.windowLimit
+	filterTaskID, runTaskID, runID, limit := p.taskID, p.selectedRunTaskID(), p.runID, p.windowLimit
 	p.loadBusy = true
 	go func() {
-		data, err := p.dep.OutputWindow(taskID, runID, limit)
+		data, err := p.dep.OutputWindow(runTaskID, runID, limit)
 		mygo.RunOnMain(func() {
 			p.loadBusy = false
-			if p.staleOutput(taskID, runID, limit) {
+			if p.staleOutput(filterTaskID, runID, limit) {
 				p.dep.Invalidate()
 				return
 			}
@@ -352,13 +336,13 @@ func (p *Page) pollOutput() {
 	if p.pollBusy || p.runID == "" {
 		return
 	}
-	taskID, runID, limit := p.taskID, p.runID, p.windowLimit
+	filterTaskID, runTaskID, runID, limit := p.taskID, p.selectedRunTaskID(), p.runID, p.windowLimit
 	p.pollBusy = true
 	go func() {
-		data, err := p.dep.OutputWindow(taskID, runID, limit)
+		data, err := p.dep.OutputWindow(runTaskID, runID, limit)
 		mygo.RunOnMain(func() {
 			p.pollBusy = false
-			if p.staleOutput(taskID, runID, limit) {
+			if p.staleOutput(filterTaskID, runID, limit) {
 				p.dep.Invalidate()
 				return
 			}
@@ -487,6 +471,25 @@ func (p *Page) selectedRun() *service.RunRow {
 	return nil
 }
 
+// selectedRunTaskID 返回当前选中运行所属的任务 ID：在「全部任务」视图下 p.taskID 为空，
+// 读取/清空历史运行输出时必须传该运行自身的 TaskID。
+func (p *Page) selectedRunTaskID() string {
+	if run := p.selectedRun(); run != nil && run.TaskID != "" {
+		return run.TaskID
+	}
+	return p.taskID
+}
+
+func runTaskLabel(r *service.RunRow) string {
+	if r == nil {
+		return ""
+	}
+	if r.TaskName != "" {
+		return r.TaskName
+	}
+	return r.TaskID
+}
+
 func (p *Page) runActive() bool {
 	if run := p.selectedRun(); run != nil && run.Active {
 		return true
@@ -575,7 +578,7 @@ func (p *Page) clearLog() {
 	if p.clearBusy {
 		return
 	}
-	taskID, runID := p.taskID, p.runID
+	taskID, runID := p.selectedRunTaskID(), p.runID
 	if runID == "" {
 		p.clearOpen = false
 		return

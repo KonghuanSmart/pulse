@@ -4,6 +4,7 @@ func (a *App) setEnabled(id string, enabled bool) {
 	for i := range a.tasks.Tasks {
 		if a.tasks.Tasks[i].ID == id {
 			a.tasks.Tasks[i].Enabled = enabled
+			a.dataGen++
 			break
 		}
 	}

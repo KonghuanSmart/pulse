@@ -117,6 +117,9 @@ func TestScanKeepsIDAndPrefersTaskFile(t *testing.T) {
 	if first[0].ID != id || first[0].Unavailable != "" {
 		t.Fatalf("目录名等于 id 的任务应可用，实际 %+v", first[0])
 	}
+	if first[0].Script != id || first[0].Path != store.ScriptPath(id) {
+		t.Fatalf("入口脚本应迁进脚本库 scripts/%s，实际 Script %q、Path %q", id, first[0].Script, first[0].Path)
+	}
 
 	// 改 task.json 才是改任务；改头部注释不再生效。
 	file, err := ReadTaskFile(SpecPath(dir))
@@ -128,12 +131,16 @@ func TestScanKeepsIDAndPrefersTaskFile(t *testing.T) {
 	if err := WriteTaskFile(SpecPath(dir), file); err != nil {
 		t.Fatalf("写回 task.json 失败: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, EntryFileName),
+	// 脚本库里的入口脚本是共用实体，改它的头部注释同样不该改到任务。
+	if err := os.WriteFile(store.ScriptPath(id),
 		[]byte("-- @name 注释里的名字\n-- @cron 0 2 0 * * *\n"), 0o644); err != nil {
-		t.Fatalf("改写入口脚本失败: %v", err)
+		t.Fatalf("改写脚本库里的入口脚本失败: %v", err)
 	}
 
 	second := scan(t, store, scanDir)
+	if second[0].Unavailable != "" {
+		t.Fatalf("改脚本头部注释不该让任务不可用: %s", second[0].Unavailable)
+	}
 	if second[0].ID != id || second[0].DirName != id {
 		t.Fatalf("ID 与目录名不该变化: %+v", second[0])
 	}
@@ -199,6 +206,47 @@ func TestScanMultipleScripts(t *testing.T) {
 	tk := tasks[0]
 	if tk.Unavailable == "" || !strings.Contains(tk.Unavailable, "helper.lua") {
 		t.Fatalf("多入口应标为不可用并点名多余的脚本，实际 %q", tk.Unavailable)
+	}
+	// 迁移已经完成、任务只是被判不可用：script 关联必须留着，否则删任务会留下孤儿脚本。
+	if tk.Script != tk.ID {
+		t.Errorf("不可用任务的 Script 应等于迁移后的 script-id %s，实际 %q", tk.ID, tk.Script)
+	}
+	file, err := ReadTaskFile(SpecPath(tk.Dir))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if file.Script != tk.ID {
+		t.Errorf("task.json 里的 script 应为 %s，实际 %q", tk.ID, file.Script)
+	}
+}
+
+func TestScanAdoptsScriptAlreadyInLibrary(t *testing.T) {
+	store := newStore(t)
+	scanDir := t.TempDir()
+	const id = "t-1a2b3c"
+	// 迁移搬到一半的状态：脚本已在脚本库，task.json 还没 script，任务目录里没有 app.lua。
+	spec := File{ID: id, Spec: Spec{Name: "签到", Cron: "0 1 0 * * *"}}
+	writeTask(t, filepath.Join(scanDir, id), "", &spec)
+	if err := os.MkdirAll(store.ScriptDir(id), 0o755); err != nil {
+		t.Fatalf("创建脚本目录失败: %v", err)
+	}
+	if err := os.WriteFile(store.ScriptPath(id), []byte(sampleScript), 0o644); err != nil {
+		t.Fatalf("写入库里的脚本失败: %v", err)
+	}
+
+	tk := find(t, scan(t, store, scanDir), id)
+	if tk.Unavailable != "" {
+		t.Fatalf("库里已有脚本时应自愈，实际不可用: %s", tk.Unavailable)
+	}
+	if tk.Script != id || tk.Path != store.ScriptPath(id) {
+		t.Fatalf("应补上 script 并指向脚本库，实际 Script %q、Path %q", tk.Script, tk.Path)
+	}
+	file, err := ReadTaskFile(SpecPath(tk.Dir))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if file.Script != id {
+		t.Fatalf("自愈后应把 script 写回 task.json，实际 %q", file.Script)
 	}
 }
 

@@ -10,8 +10,12 @@ import (
 )
 
 // Store 负责数据目录下的非任务文件，以及任务目录的删除。
-// 目录布局：<dir>/tasks/<任务 id>/、<dir>/logs/<task-id>/、<dir>/runs.jsonl、
-// <dir>/lua-store/<task-id>.json、<dir>/secrets/<task-id>.json、<dir>/settings.json。
+// 目录布局：<dir>/scripts/<script-id>/app.lua、<dir>/tasks/<任务 id>/、
+// <dir>/logs/<task-id>/、<dir>/runs.jsonl、<dir>/lua-store/<task-id>.json、
+// <dir>/secrets/<task-id>.json、<dir>/settings.json。
+//
+// 脚本库里每个脚本只有一份，可以同时被多个任务（克隆体）引用；
+// 任务目录里只有 task.json，它的 script 字段指向脚本库里的脚本。
 //
 // 扫描会为没有 task.json 的任务导入并把目录改名为生成的 id，因此读改任务目录的操作
 // 都在 mu 下串行，避免两次并发扫描各自生成一个 id。
@@ -40,7 +44,7 @@ func Open(dir string) (*Store, error) {
 			return nil, err
 		}
 	}
-	for _, sub := range []string{dir, filepath.Join(dir, "logs")} {
+	for _, sub := range []string{dir, filepath.Join(dir, "logs"), filepath.Join(dir, "scripts")} {
 		if err := os.MkdirAll(sub, 0o755); err != nil {
 			return nil, fmt.Errorf("创建数据目录 %s 失败: %w", sub, err)
 		}
@@ -53,6 +57,20 @@ func (s *Store) Dir() string { return s.dir }
 
 // LogsDir 返回日志根目录。
 func (s *Store) LogsDir() string { return filepath.Join(s.dir, "logs") }
+
+// TasksDir 返回默认的任务扫描目录：设置页把扫描目录改成了任意路径时，默认值仍是这个。
+func (s *Store) TasksDir() string { return filepath.Join(s.dir, "tasks") }
+
+// ScriptsDir 返回脚本库根目录。
+func (s *Store) ScriptsDir() string { return filepath.Join(s.dir, "scripts") }
+
+// ScriptDir 返回一个脚本的目录。
+func (s *Store) ScriptDir(scriptID string) string { return filepath.Join(s.ScriptsDir(), scriptID) }
+
+// ScriptPath 返回脚本库里入口脚本的路径。
+func (s *Store) ScriptPath(scriptID string) string {
+	return filepath.Join(s.ScriptDir(scriptID), EntryFileName)
+}
 
 // UpdateFile 读改写任务的 task.json：fn 返回错误时不落盘。
 func (s *Store) UpdateFile(t Task, fn func(*File) error) error {
@@ -73,8 +91,22 @@ func (s *Store) updateFile(t Task, fn func(*File) error) error {
 	return WriteTaskFile(path, file)
 }
 
-// Remove 删除任务目录与它的日志、持久化 KV、凭据文件。
-// 只允许删扫描目录的直接子目录，绝不会动 tasks/ 根或它的上级目录。
+// CreateTaskDir 建任务目录并写入 task.json。与 Remove 共用 store 锁：写完之前
+// 别的任务不会被按「没有引用」把共用的脚本删掉，克隆体不会指向刚被删掉的脚本。
+func (s *Store) CreateTaskDir(dir string, file File) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if file.Script != "" && !PathExists(s.ScriptPath(file.Script)) {
+		return fmt.Errorf("脚本 %s 已不存在，未创建任务目录 %s", s.ScriptPath(file.Script), dir)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建任务目录 %s 失败: %w", dir, err)
+	}
+	return WriteTaskFile(SpecPath(dir), file)
+}
+
+// Remove 删除任务目录与它的日志、持久化 KV、凭据文件；扫描目录就是默认任务目录时，
+// 脚本库里已经没有任何任务引用的脚本一并删掉。只允许删扫描目录的直接子目录，绝不会动 tasks/ 根或它的上级目录。
 func (s *Store) Remove(t Task, scanDir string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -100,7 +132,50 @@ func (s *Store) remove(t Task, scanDir string) error {
 			errs = append(errs, fmt.Errorf("删除%s %s 失败: %w", target.what, target.path, err))
 		}
 	}
+	// 任务目录已经删掉，剩下的引用只可能来自别的任务：一个都没有时脚本一起删。
+	// 脚本库固定在本数据目录，扫描目录却可以被用户改成任意路径：不是默认任务目录时
+	// 数不到别的目录里的引用，宁可把脚本留在脚本库当孤儿（不自动清理），也不删掉
+	// 仍被引用的脚本。
+	if t.Script != "" && samePath(scanDir, s.TasksDir()) {
+		refs, err := s.scriptRefs(scanDir, t.Script)
+		if err != nil {
+			errs = append(errs, err)
+		} else if refs == 0 {
+			if err := os.RemoveAll(s.ScriptDir(t.Script)); err != nil {
+				errs = append(errs, fmt.Errorf("删除脚本目录 %s 失败: %w", s.ScriptDir(t.Script), err))
+			}
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// scriptRefs 数扫描目录里还有多少个任务的 task.json 指向这个脚本。
+// 只读 task.json，不走扫描的导入与迁移：删除路径上不该有别的副作用。
+func (s *Store) scriptRefs(scanDir, scriptID string) (int, error) {
+	entries, err := os.ReadDir(scanDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("统计脚本 %s 的引用失败: %w", scriptID, err)
+	}
+	refs := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		file, err := ReadTaskFile(SpecPath(filepath.Join(scanDir, entry.Name())))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, err
+		}
+		if file.Script == scriptID {
+			refs++
+		}
+	}
+	return refs, nil
 }
 
 // checkTaskDir 确认 dir 是 scanDir 的直接子目录，避免误删 tasks/ 根或上级目录。

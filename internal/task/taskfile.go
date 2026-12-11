@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	// EntryFileName 是任务目录里固定的入口脚本名。
+	// EntryFileName 是脚本库里固定的入口脚本名。
 	EntryFileName = "app.lua"
 	// SpecFileName 是任务目录里的配置文件，任务声明的唯一真源。
 	SpecFileName = "task.json"
@@ -22,6 +22,10 @@ const (
 type File struct {
 	// ID 首次生成后不再变化；缺失时扫描会补一个并写回。
 	ID string `json:"id"`
+	// Script 指向脚本库里的 script-id（scripts/<script-id>/app.lua）：
+	// 同一份脚本可以被多个任务共用，任务只存自己的声明与参数。
+	// 旧布局的任务没有这个字段，扫描会把任务目录里的 app.lua 迁进脚本库并补上它。
+	Script string `json:"script,omitempty"`
 	Spec
 	// Enabled 缺失时视为启用，避免手写 task.json 时忘写字段导致任务静默不跑。
 	Enabled *bool             `json:"enabled,omitempty"`
@@ -35,6 +39,12 @@ func (f File) EnabledValue() bool { return f.Enabled == nil || *f.Enabled }
 func (f File) Validate() error {
 	if err := ValidateID(f.ID); err != nil {
 		return err
+	}
+	// script 直接当目录名用，格式必须与任务 id 一致。
+	if f.Script != "" {
+		if err := ValidateID(f.Script); err != nil {
+			return fmt.Errorf("script 字段 %w", err)
+		}
 	}
 	return f.Spec.Validate()
 }
@@ -102,5 +112,6 @@ func WriteTaskFile(path string, file File) error {
 // SpecPath 返回任务目录里 task.json 的路径。
 func SpecPath(dir string) string { return filepath.Join(dir, SpecFileName) }
 
-// EntryPath 返回任务目录里入口脚本的路径。
+// EntryPath 返回旧布局里任务目录内入口脚本的路径。
+// 现在入口在脚本库，这个路径只用于导入头部注释与迁移旧脚本。
 func EntryPath(dir string) string { return filepath.Join(dir, EntryFileName) }

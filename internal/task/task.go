@@ -1,6 +1,7 @@
 // Package task 定义目录式任务的模型：每个任务是 tasks/ 下的一个目录，目录名就是
-// 任务 id（t- 加 6 位十六进制），入口固定为 app.lua，元数据与用户配置存在同目录的
-// task.json 里。任务名只存在于 task.json 的 name，不影响目录名。
+// 任务 id（t- 加 6 位十六进制），元数据与用户配置存在同目录的 task.json 里。
+// 入口脚本不在这里，它放在数据目录的脚本库 scripts/<script-id>/app.lua，由 task.json
+// 的 script 字段指向：同一份脚本可以被多个任务共用，任务名只存在于 task.json 的 name。
 //
 // task.json 是唯一真源；脚本头部注释只在 task.json 缺失时作为导入来源。
 package task
@@ -119,9 +120,13 @@ type Task struct {
 	ID string
 	// DirName 是任务目录名，按契约等于 ID：目录名不跟随任务名，改名只改显示名。
 	DirName string
-	// Dir 是任务目录的绝对路径。
+	// Dir 是任务目录的绝对路径。pulse.fs 的相对路径与 pulse.exec.run 的工作目录
+	// 都以它为基准。
 	Dir string
-	// Path 是入口脚本 tasks/<目录>/app.lua 的绝对路径。
+	// Script 是脚本库里的 script-id（scripts/<script-id>/app.lua），
+	// 同一份脚本可以被多个任务共用。
+	Script string
+	// Path 是入口脚本的绝对路径，位于脚本库而不是任务目录。
 	Path string
 	Spec Spec
 	// Enabled 是任务是否参与调度。

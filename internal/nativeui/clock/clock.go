@@ -86,14 +86,14 @@ func (p *Page) View(c *ui.Context) {
 	p.advance()
 	tk := theme.TokensOf(c)
 	p.header(c, tk)
-	layout.ScrollArea(c, layout.ScrollAreaProps{Fade: true}, func() {
+	ui.Scroll(c).ScrollbarInsets(6, 2, 6, 0).Grow(1).Basis(0).MinHeight(0).Children(func() {
 		ui.Column(c).Padding(20, 28, 40, 28).Gap(20).Children(func() {
 			p.deck(c, tk)
 			p.waveCard(c, tk)
 			p.serversCard(c, tk)
 			p.feedCard(c, tk)
 		})
-	}).Grow(1).Basis(0).MinHeight(0)
+	})
 }
 
 func (p *Page) advance() {
