@@ -450,7 +450,9 @@ func planTaskGrid(groups []scriptGroup, availW float32) taskGridPlan {
 }
 
 func (a *App) taskMatrix(c *ui.Context, tk *theme.Tokens, groups []scriptGroup) {
-	grid := ui.Grid(c.Key("task-matrix")).AlignSelf(ui.Stretch).Gap(taskGridGap).AlignItems(ui.Start)
+	// 网格项按底边对齐：同行内单任务卡与不同层数的堆叠前景卡共享同一高度与顶/底基线，
+	// 堆叠后层向上错开的空间自然留在行顶，纯单任务行不产生多余顶部留白。
+	grid := ui.Grid(c.Key("task-matrix")).AlignSelf(ui.Stretch).Gap(taskGridGap).AlignItems(ui.End)
 	plan := planTaskGrid(groups, a.taskGrid.width(c, grid.Bounds().W))
 	grid.ColumnTracks(plan.tracks...)
 	grid.Children(func() {
@@ -491,13 +493,15 @@ func (a *App) stackActiveIndex(g scriptGroup) int {
 
 func (a *App) taskDeck(c *ui.Context, tk *theme.Tokens, g scriptGroup, colExtra, stepX float32) {
 	if len(g.tasks) == 1 {
+		// 始终包一层容器隔离 taskCard 内部的 AlignSelf(ui.Stretch)，防止作为网格直属子节点时
+		// 被同行堆叠卡的行高纵向拉长；右侧同步扣除 colExtra 保持与堆叠前景卡等宽。
+		slot := ui.Box(c.Key("slot:" + g.key))
 		if colExtra > 0 {
-			ui.Box(c.Key("slot:"+g.key)).AlignSelf(ui.Start).Padding(0, colExtra, 0, 0).Children(func() {
-				a.taskCard(c, tk, g.tasks[0], nil)
-			})
-			return
+			slot.Padding(0, colExtra, 0, 0)
 		}
-		a.taskCard(c, tk, g.tasks[0], nil)
+		slot.Children(func() {
+			a.taskCard(c, tk, g.tasks[0], nil)
+		})
 		return
 	}
 	activeIdx := a.stackActiveIndex(g)
@@ -506,7 +510,7 @@ func (a *App) taskDeck(c *ui.Context, tk *theme.Tokens, g scriptGroup, colExtra,
 
 	// 顶部预留向上错开量，右侧使用该列额外分配的轨道宽度（colExtra），
 	// 让后层卡片在网格位内向右上错位推开而不压缩前景卡面宽度或侵入相邻列。
-	deck := ui.Box(c.Key("deck:"+g.key)).AlignSelf(ui.Start).
+	deck := ui.Box(c.Key("deck:" + g.key)).
 		Padding(float32(backCount)*deckStepY, colExtra, 0, 0)
 	menuOpen := ui.Local(deck, "menu", func() bool { return false })
 	ctx := &deckContext{group: g, activeIdx: activeIdx, menuOpen: menuOpen}
