@@ -4,11 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"path/filepath"
 	"strings"
 
 	"pulse/internal/runner"
-	"pulse/internal/task"
 )
 
 // Pulse 是暴露给前端的服务：只有四个页面要用的方法，Core 的内部方法
@@ -63,45 +61,25 @@ func (p *Pulse) RunNow(id string) error { return p.core.RunNow(id) }
 // Stop 停止任务正在进行的运行。
 func (p *Pulse) Stop(id string) { p.core.Stop(id) }
 
-// DeleteTask 彻底删除任务：先停掉运行与 serve 进程，再依次清掉注册表条目、
-// 运行历史、日志目录与磁盘上的任务文件，最后通知界面刷新。
-// 清理过程中的问题（关 serve、清历史、清日志、删文件）不阻断删除，汇总后返回。
+// DeleteTask 彻底删除任务：先停掉运行，再依次清掉运行历史、日志目录、
+// 任务目录与任务数据，最后通知界面刷新。
+// 清理过程中的问题不阻断删除，汇总后返回。
 func (p *Pulse) DeleteTask(id string) error { return p.core.DeleteTask(id) }
 
 // SetEnabled 启用或停用任务。
 func (p *Pulse) SetEnabled(id string, enabled bool) error { return p.core.SetEnabled(id, enabled) }
 
-// ResumeServe 让被标记异常的 serve 任务重新开始监督。
-func (p *Pulse) ResumeServe(id string) error { return p.core.ResumeServe(id) }
-
-// SaveTask 把任务详情里的改动写回注册表。
+// SaveTask 把任务详情里的改动写回 task.json。
 func (p *Pulse) SaveTask(edit TaskEdit) error { return p.core.SaveTask(edit) }
 
-// ProbeTask 探测一个外部任务文件，供添加任务对话框预览元数据。
-func (p *Pulse) ProbeTask(ctx context.Context, path string) (ProbeInfo, error) {
-	path = strings.TrimSpace(path)
-	res, err := probePath(ctx, path)
+// CreateTask 新建一个任务目录并返回它的详情：入口脚本写入可直接运行的模板，
+// task.json 写入新 id、名称与本次填写的 cron。
+func (p *Pulse) CreateTask(name, cron string) (TaskDetail, error) {
+	tk, err := p.core.CreateTask(name, cron)
 	if err != nil {
-		return ProbeInfo{}, err
+		return TaskDetail{}, err
 	}
-	d := res.Describe
-	return ProbeInfo{
-		Path:       path,
-		Kind:       kindOfPath(path),
-		Name:       d.Name,
-		Cron:       d.Cron,
-		Desc:       d.Desc,
-		Mode:       d.Mode,
-		TimeoutSec: d.TimeoutSec,
-		Protocol:   d.Protocol,
-		Params:     paramRows(task.Task{Describe: d}),
-	}, nil
-}
-
-// AddTask 把外部任务文件注册进任务表，name 非空时作为显示名。
-func (p *Pulse) AddTask(ctx context.Context, path, name string) error {
-	_, err := p.core.AddTask(ctx, strings.TrimSpace(path), name)
-	return err
+	return p.GetTask(tk.ID, 0)
 }
 
 // ListRuns 返回运行记录，最新优先；taskID 为空时返回全部任务的记录。
@@ -136,6 +114,7 @@ func (p *Pulse) RunOutputWindow(taskID, runID string, maxLines int) (RunOutput, 
 				Total:   tail.Total,
 				Dropped: tail.Dropped,
 				Limit:   maxLines,
+				QR:      run.QR(),
 			}, nil
 		}
 		lines, dropped := run.Snapshot()
@@ -147,6 +126,7 @@ func (p *Pulse) RunOutputWindow(taskID, runID string, maxLines int) (RunOutput, 
 			Total:   len(lines) + dropped,
 			Dropped: dropped,
 			Limit:   activeRunMaxLines,
+			QR:      run.QR(),
 		}, nil
 	}
 	tail, err := p.core.ReadLogTail(taskID, runID, maxLines)
@@ -317,11 +297,11 @@ func (p *Pulse) clockState() (ClockState, error) {
 }
 
 // skewSamples 只取真正发出去的定时触发记录：手动触发的 skew 没有精度含义，
-// 跳过、协议违规与被取消的记录没有真正发出，都不计入偏差分位数。
+// 被取消的记录没有真正发出，都不计入偏差分位数。
 func skewSamples(records []runner.RunRecord) []float64 {
 	out := make([]float64, 0, len(records))
 	for _, rec := range records {
-		if rec.Manual || rec.Status == runner.StatusSkipped || rec.Status == runner.StatusProtocol || rec.Status == runner.StatusCanceled {
+		if rec.Manual || rec.Status == runner.StatusCanceled {
 			continue
 		}
 		out = append(out, math.Abs(rec.SkewMs))
@@ -375,19 +355,4 @@ func sampleRows(cal Calibration) []SampleRow {
 		rows = append(rows, SampleRow{Idx: i + 1, OffsetMs: millis(sample.Offset), RTTMs: millis(sample.RTT)})
 	}
 	return rows
-}
-
-// probePath 按任务类型探测元数据：.lua 解析头部注释，其余跑 describe 子命令。
-func probePath(ctx context.Context, path string) (task.ProbeResult, error) {
-	if kindOfPath(path) == task.KindLua {
-		return task.ProbeLua(path)
-	}
-	return task.Probe(ctx, path)
-}
-
-func kindOfPath(path string) task.Kind {
-	if strings.EqualFold(filepath.Ext(path), ".lua") {
-		return task.KindLua
-	}
-	return task.KindExe
 }

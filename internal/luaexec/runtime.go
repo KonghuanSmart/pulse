@@ -31,7 +31,7 @@ const (
 
 // Request 是一次 Lua 任务的运行输入。
 type Request struct {
-	// TaskID 是注册表里的任务 ID，用于隔离 cookie jar 与持久化 KV。
+	// TaskID 是任务 ID，用于隔离 cookie jar 与持久化 KV。
 	TaskID string
 	// ScriptPath 是 .lua 任务文件路径。
 	ScriptPath string
@@ -111,8 +111,7 @@ func (m *Manager) runtime(taskID string) *taskRuntime {
 }
 
 // Close 关闭并移除任务的常驻运行时，释放 LState 与 HTTP 连接。
-// lua-store/ 下的持久 KV 与 cookie 数据保留在磁盘上：删除任务不删用户数据，
-// 任务重新加入时会重新读回。
+// lua-store/ 与 secrets/ 下的文件由 task.Store 在删除任务时清掉；这里只释放进程内状态。
 func (m *Manager) Close(taskID string) {
 	m.mu.Lock()
 	rt, ok := m.runtimes[taskID]

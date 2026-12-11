@@ -1,4 +1,4 @@
-// Package service 实现面板的数据层：任务注册表、运行历史与日志、授时采样与设置，
+// Package service 实现面板的数据层：任务表、运行历史与日志、授时采样与设置，
 // 并把它们通过 mygo.Bind 暴露给前端页面。
 package service
 
@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"pulse/internal/clock"
+	"pulse/internal/luaexec"
 	"pulse/internal/runner"
 	"pulse/internal/scheduler"
 	"pulse/internal/task"
@@ -24,17 +26,21 @@ const (
 	deleteStopTimeout = 10 * time.Second
 	// deleteStopPoll 是等待运行结束时的轮询间隔。
 	deleteStopPoll = 50 * time.Millisecond
-	// deleteServeTimeout 是删除或停用任务时关闭 serve 进程的时间上限，
-	// 要覆盖 Shutdown 自身的 3 秒优雅退出加 5 秒强杀宽限。
-	deleteServeTimeout = 15 * time.Second
 	// activeRunMaxLines 是一次运行在内存里保留的最大日志行数。
-	// 面板是单进程，Lua 与 exec 的输出无上限时会直接撞爆整个宿主。
+	// 面板是单进程，脚本的输出无上限时会直接撞爆整个宿主。
 	activeRunMaxLines = 2000
 	// activeRunMaxBytes 是这些保留行的总字节上限。
 	activeRunMaxBytes = 4 << 20
 	// runDrainPoll 是退出前等待运行收尾的轮询间隔。
 	runDrainPoll = 20 * time.Millisecond
 )
+
+// taskEntryTemplate 是新建任务时写入的入口脚本模板：能直接运行，并说明调度与参数
+// 都配置在同目录的 task.json 里。
+const taskEntryTemplate = `-- pulse 任务入口脚本：业务逻辑直接写在这里。
+-- 调度（cron）、超时与运行参数配置在同目录的 task.json 里，改本文件的头部注释不再生效。
+pulse.log("pulse 任务已就绪")
+`
 
 type Options struct {
 	Store       *task.Store
@@ -50,7 +56,6 @@ type Options struct {
 type ActiveRun struct {
 	RunID     string
 	TaskID    string
-	Mode      string
 	Scheduled int64
 	Started   time.Time
 	Manual    bool
@@ -59,6 +64,88 @@ type ActiveRun struct {
 	lines   []runner.LogLine
 	bytes   int
 	dropped int
+	qr      *runQR
+}
+
+// runQR 是运行中的二维码状态：脚本每次 emit 都在这上面更新，close 时整个清空。
+type runQR struct {
+	Value       string
+	Title       string
+	Hint        string
+	Status      string
+	ExpiresIn   int
+	ExpiresAtMs int64
+}
+
+// onLine 接收运行输出：普通行进实时窗口，ctl 流的事件更新二维码状态、不进窗口。
+func (r *ActiveRun) onLine(stream, line string) {
+	if stream == luaexec.EventStream {
+		r.applyEvent(line)
+		return
+	}
+	r.append(stream, line)
+}
+
+// applyEvent 把一次 qr 事件合进二维码状态：带 value 的是新一轮二维码，
+// 只带 status 的是就地更新，close 收起。没有二维码时只更新状态没有意义，直接忽略。
+func (r *ActiveRun) applyEvent(line string) {
+	event, ok := luaexec.ParseEvent(line)
+	if !ok || event.Type != luaexec.EventQR {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if event.Close {
+		r.qr = nil
+		return
+	}
+	if event.Value == nil && r.qr == nil {
+		return
+	}
+	if r.qr == nil {
+		r.qr = &runQR{}
+	}
+	qr := r.qr
+	if event.Value != nil {
+		qr.Value, qr.Title, qr.Hint = *event.Value, event.Title, event.Hint
+		qr.ExpiresIn, qr.ExpiresAtMs = event.ExpiresIn, 0
+	} else {
+		if event.Title != "" {
+			qr.Title = event.Title
+		}
+		if event.Hint != "" {
+			qr.Hint = event.Hint
+		}
+		if event.ExpiresIn > 0 {
+			qr.ExpiresIn = event.ExpiresIn
+		}
+	}
+	if event.Status != "" {
+		qr.Status = event.Status
+	}
+	if event.ExpiresIn > 0 {
+		qr.ExpiresAtMs = time.Now().UnixMilli() + int64(event.ExpiresIn)*1000
+	}
+}
+
+// QR 返回运行中的二维码，没有时返回 nil。
+func (r *ActiveRun) QR() *RunQRRow {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.qr == nil {
+		return nil
+	}
+	waiting := r.qr.Status == luaexec.QRPending || r.qr.Status == luaexec.QRScanned
+	row := &RunQRRow{
+		Value:       r.qr.Value,
+		Title:       r.qr.Title,
+		Hint:        r.qr.Hint,
+		Status:      r.qr.Status,
+		ExpiresIn:   r.qr.ExpiresIn,
+		ExpiresAtMs: r.qr.ExpiresAtMs,
+		Waiting:     waiting,
+	}
+	return row
 }
 
 // Snapshot 返回内存里保留的最近一段输出，以及因超出上限被丢弃的行数。
@@ -94,7 +181,7 @@ type Core struct {
 	cfgErr   string
 
 	mu      sync.Mutex
-	reg     *task.Registry
+	tasks   []task.Task
 	cfg     Settings
 	active  map[string]*ActiveRun
 	cancels map[string]context.CancelFunc
@@ -108,7 +195,7 @@ type Core struct {
 }
 
 func New(opts Options) (*Core, error) {
-	reg, err := opts.Store.Load()
+	tasks, err := opts.Store.Scan(opts.Settings.ScanDir)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +205,7 @@ func New(opts Options) (*Core, error) {
 		dispatch: opts.Dispatch,
 		clk:      opts.Clock,
 		sampler:  opts.Sampler,
-		reg:      reg,
+		tasks:    tasks,
 		cfg:      opts.Settings,
 		cfgErr:   errorText(opts.SettingsErr),
 		active:   make(map[string]*ActiveRun),
@@ -143,57 +230,76 @@ func (c *Core) Start(ctx context.Context) {
 
 // Fire 执行一次调度触发的运行，并把实时输出推给前端。
 func (c *Core) Fire(ctx context.Context, req runner.FireRequest) {
-	run := c.beginRun(req.Meta.TaskID, req.Meta.RunID, req.Meta.Mode, req.Meta.ScheduledMs, req.Meta.Manual)
-	if run == nil {
+	run, err := c.beginRun(req.Meta.TaskID, req.Meta.RunID, req.Meta.ScheduledMs, req.Meta.Manual, nil)
+	if err != nil {
+		log.Printf("%v，丢弃本次运行", err)
 		return
 	}
-	req.OnLine = run.append
-	c.dispatch.Fire(ctx, req)
-	c.endRun(req.Meta.RunID)
+	c.execute(ctx, run, req)
 }
 
-// beginRun 登记一次正在进行的运行；任务此刻不允许运行时返回 nil。
-// 调度器可能持着过期的触发快照，这里按注册表兜底拦一次，
+// execute 把已登记的运行跑到底，结束后从活动运行里摘掉。
+func (c *Core) execute(ctx context.Context, run *ActiveRun, req runner.FireRequest) {
+	req.OnLine = run.onLine
+	c.dispatch.Fire(ctx, req)
+	c.endRun(run.RunID)
+}
+
+// beginRun 登记一次正在进行的运行；任务此刻不允许运行时返回原因。
+// cancel 非空时同时登记取消函数，让 Stop 在运行开始前后都能叫停它。
+// 调度器可能持着过期的触发快照，这里按任务表兜底拦一次，
 // 避免已删除或已停用的任务重建 logs/<task-id>/ 并写回一条孤儿运行记录。
-func (c *Core) beginRun(taskID, runID, mode string, scheduled int64, manual bool) *ActiveRun {
+func (c *Core) beginRun(taskID, runID string, scheduled int64, manual bool, cancel context.CancelFunc) (*ActiveRun, error) {
 	c.mu.Lock()
-	if !c.runnableLocked(taskID, manual) {
+	if err := c.runnableLocked(taskID, manual); err != nil {
 		c.mu.Unlock()
-		log.Printf("任务 %s 已删除、停用或不可用，丢弃本次运行", taskID)
-		return nil
+		return nil, err
 	}
 	run := &ActiveRun{
 		RunID:     runID,
 		TaskID:    taskID,
-		Mode:      mode,
 		Scheduled: scheduled,
 		Started:   c.clk.Now(),
 		Manual:    manual,
 	}
 	c.active[runID] = run
+	if cancel != nil {
+		c.cancels[runID] = cancel
+	}
 	c.mu.Unlock()
 	c.emitRuns(taskID, runID, RunStarted)
 	c.emitTasks(ReasonRun)
-	return run
+	return run, nil
 }
 
-// runnableLocked 报告任务此刻还能不能开始一次运行。正在被删除的任务一律不能；
-// 调度触发还要求任务仍在注册表里、启用且可用，手动运行只受删除限制（与界面一致）。
-func (c *Core) runnableLocked(taskID string, manual bool) bool {
+// runnableLocked 报告任务此刻还能不能开始一次运行，不能时返回原因。
+// 正在被删除、或已有一次运行还没结束的任务一律不能，手动运行也一样；
+// 调度触发还要求任务仍然存在、启用且可用。
+func (c *Core) runnableLocked(taskID string, manual bool) error {
 	if c.deleting[taskID] {
-		return false
+		return fmt.Errorf("任务 %s 正在删除，不能开始运行", taskID)
+	}
+	if c.activeRunLocked(taskID) {
+		return fmt.Errorf("任务 %s 上一次运行还没结束，等它结束后再运行", taskID)
 	}
 	if manual {
-		return true
+		return nil
 	}
-	if c.reg == nil {
-		return false
-	}
-	tk, ok := c.reg.Find(taskID)
+	tk, ok := findTask(c.tasks, taskID)
 	if !ok || !tk.Enabled || tk.Unavailable != "" {
-		return false
+		return fmt.Errorf("任务 %s 已删除、停用或不可用，不能开始运行", taskID)
 	}
-	return true
+	return nil
+}
+
+// activeRunLocked 报告该任务是否有正在进行的运行。
+func (c *Core) activeRunLocked(taskID string) bool {
+	for _, run := range c.active {
+		if run.TaskID == taskID {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Core) endRun(runID string) {
@@ -225,7 +331,6 @@ func (c *Core) RunNow(id string) error {
 	now := c.clk.Now()
 	meta := runner.Meta{
 		TaskID:      tk.ID,
-		Mode:        string(effectiveMode(tk)),
 		RunID:       runner.NewRunID(now),
 		ScheduledMs: now.UnixMilli(),
 		FiredMs:     now.UnixMilli(),
@@ -233,14 +338,15 @@ func (c *Core) RunNow(id string) error {
 		RTTMs:       millis(c.clk.RTT()),
 		Manual:      true,
 	}
-	ctx := c.context()
-	runCtx, cancel := context.WithCancel(ctx)
-	c.mu.Lock()
-	c.cancels[meta.RunID] = cancel
-	c.mu.Unlock()
+	runCtx, cancel := context.WithCancel(c.context())
+	run, err := c.beginRun(tk.ID, meta.RunID, meta.ScheduledMs, meta.Manual, cancel)
+	if err != nil {
+		cancel()
+		return err
+	}
 	go func() {
 		defer cancel()
-		c.Fire(runCtx, runner.FireRequest{Task: tk, Meta: meta, Params: params})
+		c.execute(runCtx, run, runner.FireRequest{Task: tk, Meta: meta, Params: params})
 	}()
 	return nil
 }
@@ -266,15 +372,16 @@ func (c *Core) cancelRuns(id string) {
 	c.mu.Unlock()
 }
 
-// DeleteTask 彻底删除一个任务：先停掉正在进行的运行与 serve 进程，再从注册表、
-// 运行历史、日志目录与磁盘上清掉它，最后重建调度表并通知界面。
-// 注册表条目删不掉时直接返回，不再动其他东西；之后的清理步骤尽力完成，
+// DeleteTask 彻底删除一个任务：先停掉正在进行的运行，再删掉任务目录、运行历史、
+// 日志目录、持久化 KV 与凭据文件，最后重建调度表并通知界面。
+// 删除磁盘数据失败时直接返回，不再动其他东西；之后的清理步骤尽力完成，
 // 出错也不阻断删除，错误汇总后返回给调用方。
 func (c *Core) DeleteTask(id string) error {
-	if _, ok := c.Task(id); !ok {
+	removed, ok := c.Task(id)
+	if !ok {
 		return fmt.Errorf("任务 %s 不存在", id)
 	}
-	// 从这里开始这个任务不允许再开始新运行：注册表改完到调度表重建之间还有一段窗口，
+	// 从这里开始这个任务不允许再开始新运行：删除完到调度表重建之间还有一段窗口，
 	// 期间过期的触发不能把日志目录和运行记录写回来。
 	c.mu.Lock()
 	c.deleting[id] = true
@@ -289,49 +396,24 @@ func (c *Core) DeleteTask(id string) error {
 		return err
 	}
 
-	var removed task.Task
-	reg, err := c.store.Update(func(reg *task.Registry) error {
-		t, err := reg.Remove(id)
-		if err != nil {
-			return err
-		}
-		removed = t
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	c.reg = reg
-	tasks := append([]task.Task(nil), reg.Tasks...)
-	c.mu.Unlock()
-	// 先把任务从调度表里摘掉，后面的清理期间不会有新的触发。
-	c.setTasks(tasks)
-
-	serveCtx, cancelServe := context.WithTimeout(c.context(), deleteServeTimeout)
-	defer cancelServe()
-	var cleanupErrs []error
-	if err := c.dispatch.CloseServe(serveCtx, id); err != nil {
-		cleanupErrs = append(cleanupErrs, err)
-	}
 	c.runner.CloseLua(id)
+	var cleanupErrs []error
 	if err := c.runner.History().RemoveTask(id); err != nil {
 		cleanupErrs = append(cleanupErrs, err)
 	}
-	if err := c.runner.RemoveLogs(id); err != nil {
-		cleanupErrs = append(cleanupErrs, err)
-	}
-	if err := removeTaskFile(removed); err != nil {
+	if err := c.store.Remove(removed, c.Settings().ScanDir); err != nil {
 		cleanupErrs = append(cleanupErrs, err)
 	}
 
-	c.emitTasks(ReasonRegistry)
+	if err := c.Reload(); err != nil {
+		cleanupErrs = append(cleanupErrs, err)
+	}
 	log.Printf("任务 %s 已删除", id)
 	return errors.Join(cleanupErrs...)
 }
 
 // stopForDelete 取消任务的运行并等它们结束；超时返回错误，不给无限等待。
-// 等待期间反复取消：调度表要到注册表删完才重建，这中间的触发也能被叫停。
+// 等待期间反复取消：调度表要到删除完才重建，这中间的触发也能被叫停。
 func (c *Core) stopForDelete(id string) error {
 	deadline := time.Now().Add(deleteStopTimeout)
 	for {
@@ -347,76 +429,28 @@ func (c *Core) stopForDelete(id string) error {
 	}
 }
 
-// removeTaskFile 删除磁盘上的任务文件。只删确实存在的普通文件：
-// 目录、符号链接等一律跳过，避免误删。文件已不在时视为删完。
-func removeTaskFile(tk task.Task) error {
-	path := strings.TrimSpace(tk.Path)
-	if path == "" {
-		return nil
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("检查任务文件 %s 失败: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("任务文件 %s 不是普通文件，已跳过删除", path)
-	}
-	if err := os.Remove(path); err != nil {
-		return fmt.Errorf("删除任务文件 %s 失败: %w", path, err)
-	}
-	return nil
-}
-
-// SetEnabled 启用或停用任务。停用时关闭该任务正在被监督的 serve 进程，
-// 不让它在后台被自动重启；重新启用后下一次触发会重新拉起。
+// SetEnabled 启用或停用任务：写回任务的 task.json，然后重扫并重设调度表。
 func (c *Core) SetEnabled(id string, enabled bool) error {
-	if err := c.updateRegistry(func(reg *task.Registry) error { return reg.SetEnabled(id, enabled) }); err != nil {
+	tk, ok := c.Task(id)
+	if !ok {
+		return fmt.Errorf("任务 %s 不存在", id)
+	}
+	if tk.Unavailable != "" {
+		return fmt.Errorf("任务 %s 当前不可用，不能改启停: %s", id, tk.Unavailable)
+	}
+	if err := c.store.UpdateFile(tk, func(file *task.File) error {
+		file.Enabled = &enabled
+		return nil
+	}); err != nil {
 		return err
 	}
-	if enabled {
-		return nil
-	}
-	serveCtx, cancelServe := context.WithTimeout(c.context(), deleteServeTimeout)
-	defer cancelServe()
-	if err := c.dispatch.CloseServe(serveCtx, id); err != nil {
-		return fmt.Errorf("任务 %s 已停用，但 serve 进程关闭失败: %w", id, err)
-	}
-	c.emitTasks(ReasonServe)
-	return nil
-}
-
-func (c *Core) ServeState(taskID string) (runner.ServeState, bool) {
-	mgr, ok := c.dispatch.ServeManager(taskID)
-	if !ok {
-		return runner.ServeStopped, false
-	}
-	return mgr.State(), true
-}
-
-// ResumeServe 让被标记异常的 serve 任务重新开始监督。
-func (c *Core) ResumeServe(taskID string) error {
-	mgr, ok := c.dispatch.ServeManager(taskID)
-	if !ok {
-		return fmt.Errorf("这个任务还没有 serve 进程，先等它被调度一次")
-	}
-	mgr.Resume()
-	c.emitTasks(ReasonServe)
-	log.Printf("任务 %s 的 serve 进程已请求恢复", taskID)
-	return nil
+	return c.Reload()
 }
 
 func (c *Core) IsRunning(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, run := range c.active {
-		if run.TaskID == id {
-			return true
-		}
-	}
-	return false
+	return c.activeRunLocked(id)
 }
 
 func (c *Core) RunningIDs() map[string]bool {
@@ -471,29 +505,29 @@ func (c *Core) LiveRun(runID string) (*ActiveRun, bool) {
 }
 
 func (c *Core) Tasks() []task.Task {
-	reg := c.registry()
-	if reg == nil {
-		return nil
-	}
-	return append([]task.Task(nil), reg.Tasks...)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]task.Task(nil), c.tasks...)
 }
 
 func (c *Core) Task(id string) (task.Task, bool) {
-	reg := c.registry()
-	if reg == nil {
-		return task.Task{}, false
-	}
-	t, ok := reg.Find(id)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	tk, ok := findTask(c.tasks, id)
 	if !ok {
 		return task.Task{}, false
 	}
-	return *t, true
+	return tk, true
 }
 
-func (c *Core) registry() *task.Registry {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.reg
+// findTask 按 ID 在任务表里查找。
+func findTask(tasks []task.Task, id string) (task.Task, bool) {
+	for _, tk := range tasks {
+		if tk.ID == id {
+			return tk, true
+		}
+	}
+	return task.Task{}, false
 }
 
 func (c *Core) Settings() Settings {
@@ -537,7 +571,7 @@ func (c *Core) SetPaused(paused bool) {
 // Paused 报告全局调度是否暂停。
 func (c *Core) Paused() bool { return c.sched.Paused() }
 
-// TodayRuns 统计今日运行记录的成功与失败条数；跳过的记录两边都不算。
+// TodayRuns 统计今日运行记录的成功与失败条数；取消的记录两边都不算。
 func (c *Core) TodayRuns() (ok int, fail int, err error) {
 	records, err := c.runner.History().List()
 	if err != nil {
@@ -552,7 +586,7 @@ func (c *Core) TodayRuns() (ok int, fail int, err error) {
 		switch rec.Status {
 		case runner.StatusOK:
 			ok++
-		case runner.StatusSkipped, runner.StatusCanceled:
+		case runner.StatusCanceled:
 		default:
 			fail++
 		}
@@ -632,98 +666,115 @@ func (c *Core) ApplySettings(mutate func(cfg *Settings)) error {
 	return nil
 }
 
-// Reload 从磁盘重新读取注册表并重设调度表。
+// Reload 重新扫描任务目录并重设调度表。
 func (c *Core) Reload() error {
-	reg, err := c.store.Load()
+	tasks, err := c.store.Scan(c.Settings().ScanDir)
 	if err != nil {
 		return err
 	}
 	c.mu.Lock()
-	c.reg = reg
-	tasks := append([]task.Task(nil), reg.Tasks...)
+	c.tasks = tasks
 	c.mu.Unlock()
 	c.setTasks(tasks)
 	c.emitTasks(ReasonRegistry)
 	return nil
 }
 
-// AddTask 探测并注册一个外部任务文件，name 非空时作为显示名。
-func (c *Core) AddTask(ctx context.Context, path, name string) (task.Task, error) {
-	created, err := c.store.AddExternal(ctx, path)
-	if err != nil {
-		return task.Task{}, err
-	}
-	name = strings.TrimSpace(name)
-	if name != "" && name != created.Describe.Name {
-		if _, err := c.store.Update(func(reg *task.Registry) error {
-			return reg.SetDisplayName(created.ID, name)
-		}); err != nil {
-			return task.Task{}, err
-		}
-	}
-	if err := c.Reload(); err != nil {
-		return task.Task{}, err
-	}
-	if tk, ok := c.Task(created.ID); ok {
-		return tk, nil
-	}
-	return created, nil
-}
-
-// SaveTask 把任务详情里的改动写回注册表；Mode 为空时保持原有模式。
+// SaveTask 把任务详情里的改动写回 task.json；改名只改显示名，任务目录（= 任务 id）不动。
+// name、cron 为空时保留现有值（界面上清空输入等同于不改）。
 func (c *Core) SaveTask(edit TaskEdit) error {
 	tk, ok := c.Task(edit.ID)
 	if !ok {
 		return fmt.Errorf("任务 %s 不存在", edit.ID)
 	}
-	both := tk.Describe.Mode == task.ModeBoth
-	return c.updateRegistry(func(reg *task.Registry) error {
-		if err := reg.SetDisplayName(edit.ID, edit.Name); err != nil {
-			return err
+	name := strings.TrimSpace(edit.Name)
+	cron := strings.TrimSpace(edit.Cron)
+	if cron != "" {
+		if err := task.ValidateCron(cron); err != nil {
+			return fmt.Errorf("任务 %s 的 cron 无效: %w", edit.ID, err)
 		}
-		if err := reg.SetCron(edit.ID, edit.Cron); err != nil {
-			return err
+	}
+	if edit.Values != nil {
+		if _, err := task.ValidateValues(tk.Spec, edit.Values); err != nil {
+			return fmt.Errorf("任务 %s 的参数校验失败: %w", edit.ID, err)
 		}
-		if both && edit.Mode != "" {
-			if err := reg.SetMode(edit.ID, edit.Mode); err != nil {
-				return err
-			}
-		}
-		if edit.Values == nil {
-			return nil
-		}
-		return reg.SetValues(edit.ID, edit.Values)
-	})
-}
+	}
 
-// updateRegistry 在事务里修改注册表，成功后替换内存快照并重设调度表。
-func (c *Core) updateRegistry(fn func(reg *task.Registry) error) error {
-	reg, err := c.store.Update(fn)
-	if err != nil {
+	if err := c.store.UpdateFile(tk, func(file *task.File) error {
+		if name != "" {
+			file.Spec.Name = name
+		}
+		if cron != "" {
+			file.Spec.Cron = cron
+		}
+		if edit.Values != nil {
+			file.Values = edit.Values
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	c.reg = reg
-	tasks := append([]task.Task(nil), reg.Tasks...)
-	c.mu.Unlock()
-	c.setTasks(tasks)
-	c.emitTasks(ReasonRegistry)
-	return nil
+	return c.Reload()
+}
+
+// CreateTask 新建一个任务：先生成 id，再建 tasks/<id>/ 并写入入口脚本模板与
+// task.json，重新扫描后返回新任务。任务名只写进 task.json，不再用作目录名；
+// cron 是用户这次填写的调度。
+func (c *Core) CreateTask(name, cron string) (task.Task, error) {
+	enabled := true
+	file := task.File{
+		Spec:    task.Spec{Name: name, Cron: strings.TrimSpace(cron)},
+		Enabled: &enabled,
+	}
+	id, err := task.NewID(func(id string) bool {
+		_, taken := c.Task(id)
+		return taken
+	})
+	if err != nil {
+		return task.Task{}, err
+	}
+	file.ID = id
+	if err := file.Validate(); err != nil {
+		return task.Task{}, err
+	}
+	dir := filepath.Join(c.Settings().ScanDir, id)
+	if _, err := os.Lstat(dir); err == nil {
+		return task.Task{}, fmt.Errorf("任务目录 %s 已存在，请先清理它再试", dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return task.Task{}, fmt.Errorf("检查任务目录 %s 失败: %w", dir, err)
+	}
+	if err := writeNewTask(dir, file); err != nil {
+		os.RemoveAll(dir)
+		return task.Task{}, err
+	}
+	if err := c.Reload(); err != nil {
+		return task.Task{}, err
+	}
+	tk, ok := c.Task(id)
+	if !ok {
+		return task.Task{}, fmt.Errorf("新建任务 %s 后重新扫描没有找到它", name)
+	}
+	return tk, nil
+}
+
+// writeNewTask 创建一个任务目录的内容；失败时由调用方清掉半成品目录。
+func writeNewTask(dir string, file task.File) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("创建任务目录 %s 失败: %w", dir, err)
+	}
+	entry := task.EntryPath(dir)
+	if err := os.WriteFile(entry, []byte(taskEntryTemplate), 0o644); err != nil {
+		return fmt.Errorf("写入入口脚本 %s 失败: %w", entry, err)
+	}
+	return task.WriteTaskFile(task.SpecPath(dir), file)
 }
 
 func (c *Core) setTasks(tasks []task.Task) { c.sched.SetTasks(tasks) }
 
-// hasUnavailable 报告是否有「文件仍在、但探测失败」的扫描来源任务。
+// hasUnavailable 报告是否有「入口仍在、但解析失败」的任务，供目录监听定期重试。
 func (c *Core) hasUnavailable() bool {
-	reg := c.registry()
-	if reg == nil {
-		return false
-	}
-	for _, tk := range reg.Tasks {
-		if tk.Unavailable == "" || tk.Source != task.SourceScan {
-			continue
-		}
-		if task.PathExists(tk.Path) {
+	for _, tk := range c.Tasks() {
+		if tk.Unavailable != "" && task.PathExists(tk.Path) {
 			return true
 		}
 	}
@@ -753,17 +804,17 @@ func (c *Core) syncWorker(ctx context.Context) {
 
 func (c *Core) syncOnce() {
 	cfg := c.Settings()
-	reg, _, err := c.store.Sync(c.context(), cfg.ScanDir)
+	tasks, err := c.store.Scan(cfg.ScanDir)
 
 	c.mu.Lock()
 	if err != nil {
 		c.syncErr = err.Error()
 		log.Printf("扫描任务目录失败: %v", err)
 	} else {
-		c.reg = reg
+		c.tasks = tasks
 		c.syncErr = ""
 	}
-	tasks := append([]task.Task(nil), c.reg.Tasks...)
+	tasks = append([]task.Task(nil), c.tasks...)
 	c.mu.Unlock()
 
 	c.setTasks(tasks)
@@ -775,14 +826,6 @@ func (c *Core) context() context.Context {
 		return context.Background()
 	}
 	return c.ctx
-}
-
-// effectiveMode 返回任务实际生效的运行模式，空值按 exec 处理。
-func effectiveMode(tk task.Task) task.Mode {
-	if tk.Mode == "" {
-		return task.ModeExec
-	}
-	return tk.Mode
 }
 
 func millis(d time.Duration) float64 {

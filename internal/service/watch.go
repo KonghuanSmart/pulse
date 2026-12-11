@@ -2,8 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
-	"os"
 	"time"
 
 	"pulse/internal/task"
@@ -18,7 +16,7 @@ const (
 	unavailableRetry = 60 * time.Second
 )
 
-// watch 轮询扫描目录，发现任务文件新增、删除、改名或修改时自动同步。
+// watch 轮询扫描目录，发现任务新增、删除、改名或修改时自动同步。
 func (c *Core) watch(ctx context.Context) {
 	var (
 		started  bool
@@ -65,19 +63,7 @@ func (c *Core) watch(ctx context.Context) {
 
 // captureDir 返回扫描目录下任务文件的签名：路径 → 大小与修改时间。
 func captureDir(dir string) map[string]string {
-	paths, err := task.ScanDir(dir)
-	if err != nil {
-		return nil
-	}
-	sig := make(map[string]string, len(paths))
-	for _, path := range paths {
-		info, err := os.Stat(path)
-		if err != nil {
-			continue
-		}
-		sig[path] = fmt.Sprintf("%d/%d", info.Size(), info.ModTime().UnixNano())
-	}
-	return sig
+	return task.Signature(dir)
 }
 
 func sameSignature(a, b map[string]string) bool {

@@ -9,11 +9,12 @@ import (
 	"sync"
 )
 
-// storeFileName 是任务注册表文件名。
-const storeFileName = "tasks.json"
-
-// Store 负责数据目录下的任务注册表读写。
-// 目录布局：<dir>/tasks.json、<dir>/logs/<task-id>/、<dir>/runs.jsonl（旧版 runs.json 启动时迁移）。
+// Store 负责数据目录下的非任务文件，以及任务目录的删除。
+// 目录布局：<dir>/tasks/<任务 id>/、<dir>/logs/<task-id>/、<dir>/runs.jsonl、
+// <dir>/lua-store/<task-id>.json、<dir>/secrets/<task-id>.json、<dir>/settings.json。
+//
+// 扫描会为没有 task.json 的任务导入并把目录改名为生成的 id，因此读改任务目录的操作
+// 都在 mu 下串行，避免两次并发扫描各自生成一个 id。
 type Store struct {
 	mu  sync.Mutex
 	dir string
@@ -53,60 +54,70 @@ func (s *Store) Dir() string { return s.dir }
 // LogsDir 返回日志根目录。
 func (s *Store) LogsDir() string { return filepath.Join(s.dir, "logs") }
 
-// Path 返回注册表文件路径。
-func (s *Store) Path() string { return filepath.Join(s.dir, storeFileName) }
-
-// Load 读取注册表。文件不存在时返回空注册表。
-func (s *Store) Load() (*Registry, error) {
+// UpdateFile 读改写任务的 task.json：fn 返回错误时不落盘。
+func (s *Store) UpdateFile(t Task, fn func(*File) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.loadLocked()
+	return s.updateFile(t, fn)
 }
 
-func (s *Store) loadLocked() (*Registry, error) {
-	reg := &Registry{}
-	ok, err := ReadJSONFile(s.Path(), reg)
+func (s *Store) updateFile(t Task, fn func(*File) error) error {
+	path := SpecPath(t.Dir)
+	file, err := ReadTaskFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("读取任务注册表 %s 失败: %w", s.Path(), err)
+		return err
 	}
-	if !ok {
-		return &Registry{}, nil
+	if err := fn(&file); err != nil {
+		return err
 	}
-	if reg.Tasks == nil {
-		reg.Tasks = []Task{}
-	}
-	return reg, nil
+	return WriteTaskFile(path, file)
 }
 
-// Save 原子写入注册表（临时文件 + rename）。
-func (s *Store) Save(reg *Registry) error {
+// Remove 删除任务目录与它的日志、持久化 KV、凭据文件。
+// 只允许删扫描目录的直接子目录，绝不会动 tasks/ 根或它的上级目录。
+func (s *Store) Remove(t Task, scanDir string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.saveLocked(reg)
+	return s.remove(t, scanDir)
 }
 
-func (s *Store) saveLocked(reg *Registry) error {
-	if err := WriteJSONAtomic(s.Path(), reg); err != nil {
-		return fmt.Errorf("写入任务注册表 %s 失败: %w", s.Path(), err)
+func (s *Store) remove(t Task, scanDir string) error {
+	if err := checkTaskDir(scanDir, t.Dir); err != nil {
+		return err
+	}
+	targets := []struct {
+		path string
+		what string
+	}{
+		{t.Dir, "任务目录"},
+		{filepath.Join(s.LogsDir(), t.ID), "任务日志目录"},
+		{filepath.Join(s.dir, "lua-store", t.ID+".json"), "Lua 持久化数据"},
+		{filepath.Join(s.dir, "secrets", t.ID+".json"), "任务凭据"},
+	}
+	var errs []error
+	for _, target := range targets {
+		if err := os.RemoveAll(target.path); err != nil {
+			errs = append(errs, fmt.Errorf("删除%s %s 失败: %w", target.what, target.path, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkTaskDir 确认 dir 是 scanDir 的直接子目录，避免误删 tasks/ 根或上级目录。
+func checkTaskDir(scanDir, dir string) error {
+	root, err := filepath.Abs(scanDir)
+	if err != nil {
+		return fmt.Errorf("解析任务扫描目录 %s 失败: %w", scanDir, err)
+	}
+	target, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("解析任务目录 %s 失败: %w", dir, err)
+	}
+	name := filepath.Base(target)
+	if name == "" || name == "." || name == ".." || !samePath(filepath.Dir(target), root) {
+		return fmt.Errorf("拒绝操作 %s：它不是 %s 的直接子目录", dir, scanDir)
 	}
 	return nil
-}
-
-// Update 在一个事务里读改写注册表。fn 返回错误时不落盘。
-func (s *Store) Update(fn func(reg *Registry) error) (*Registry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	reg, err := s.loadLocked()
-	if err != nil {
-		return nil, err
-	}
-	if err := fn(reg); err != nil {
-		return nil, err
-	}
-	if err := s.saveLocked(reg); err != nil {
-		return nil, err
-	}
-	return reg, nil
 }
 
 // ReadJSONFile 读取 JSON 文件，文件不存在时返回 ok=false 且无错误。

@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/service"
 )
 
@@ -83,6 +84,7 @@ type Page struct {
 	pending string
 
 	output      *service.RunOutput
+	raw         []service.LogLineView
 	lines       []service.LogLineView
 	view        []logLine
 	rowHeights  []float32
@@ -377,18 +379,18 @@ func (p *Page) pollOutput() {
 func (p *Page) adopt(data service.RunOutput, wholesale bool) {
 	prev := p.output
 	if prev == nil || prev.RunID != data.RunID {
-		p.lines = cloneLines(data.Lines)
-		p.measured = map[int]float32{}
+		p.replaceWindow(data.Lines)
 		p.output = &data
 		p.viewBuilt = false
 		return
 	}
-	replace := wholesale || windowShrank(*prev, data)
-	if replace {
-		p.lines = cloneLines(data.Lines)
-		p.measured = map[int]float32{}
+	if wholesale || windowShrank(*prev, data) {
+		p.replaceWindow(data.Lines)
+	} else if merged, ok := mergeLines(*prev, data, p.raw); ok {
+		p.raw = merged
+		p.lines = visibleLines(merged)
 	} else {
-		p.lines = mergeLines(*prev, data, p.lines)
+		p.replaceWindow(data.Lines)
 	}
 	if prev.Active && !data.Active {
 		p.earlierDone = false
@@ -397,34 +399,48 @@ func (p *Page) adopt(data service.RunOutput, wholesale bool) {
 	p.viewBuilt = false
 }
 
+func (p *Page) replaceWindow(raw []service.LogLineView) {
+	p.raw = cloneLines(raw)
+	p.lines = visibleLines(p.raw)
+	p.measured = map[int]float32{}
+}
+
 func windowShrank(prev, next service.RunOutput) bool {
 	return len(next.Lines) < len(prev.Lines) || next.Dropped < prev.Dropped
 }
 
-func mergeLines(prev, next service.RunOutput, current []service.LogLineView) []service.LogLineView {
+func mergeLines(prev, next service.RunOutput, raw []service.LogLineView) ([]service.LogLineView, bool) {
 	shift := next.Dropped - prev.Dropped
-	if len(current) != len(prev.Lines) {
-		return cloneLines(next.Lines)
+	if len(raw) != len(prev.Lines) || shift < 0 || shift > len(raw) {
+		return nil, false
 	}
-	if shift < 0 || shift > len(current) {
-		return cloneLines(next.Lines)
+	if shift == 0 && len(raw) == len(next.Lines) {
+		return raw, true
 	}
-	if shift == 0 && len(current) == len(next.Lines) {
-		return current
+	keep := len(raw) - shift
+	if keep > len(next.Lines) {
+		return nil, false
 	}
-	keep := len(current) - shift
-	fresh := keep
-	merged := make([]service.LogLineView, 0, keep+len(next.Lines)-fresh)
-	merged = append(merged, current[shift:]...)
-	if fresh <= len(next.Lines) {
-		merged = append(merged, next.Lines[fresh:]...)
-	}
-	return merged
+	merged := make([]service.LogLineView, 0, len(next.Lines))
+	merged = append(merged, raw[shift:]...)
+	merged = append(merged, next.Lines[keep:]...)
+	return merged, true
 }
 
 func cloneLines(lines []service.LogLineView) []service.LogLineView {
 	out := make([]service.LogLineView, len(lines))
 	copy(out, lines)
+	return out
+}
+
+func visibleLines(lines []service.LogLineView) []service.LogLineView {
+	out := make([]service.LogLineView, 0, len(lines))
+	for _, line := range lines {
+		if line.Stream == luaexec.EventStream {
+			continue
+		}
+		out = append(out, line)
+	}
 	return out
 }
 
@@ -439,6 +455,7 @@ func (p *Page) selectRun(id string) {
 
 func (p *Page) resetOutput() {
 	p.output = nil
+	p.raw = nil
 	p.lines = nil
 	p.measured = map[int]float32{}
 	p.windowLimit = windowBase
@@ -577,6 +594,7 @@ func (p *Page) clearLog() {
 			p.cleared[runID] = true
 			if p.runID == runID {
 				p.output = nil
+				p.raw = nil
 				p.lines = nil
 				p.measured = map[int]float32{}
 				p.viewBuilt = false

@@ -21,9 +21,6 @@ const (
 	StatusFailed   = "failed"
 	StatusTimeout  = "timeout"
 	StatusCanceled = "canceled"
-	StatusProtocol = "protocol"
-	StatusSkipped  = "skipped"
-	StatusAbnormal = "abnormal"
 )
 
 // DefaultRetentionDays 是运行历史的默认保留天数。
@@ -41,7 +38,7 @@ const (
 	logSweepInterval = 10 * time.Minute
 )
 
-// RunRecord 是一次运行的观测记录，对应 docs/protocol.md 第 5 节。
+// RunRecord 是一次运行的观测记录。
 // 时间统一为 UTC 毫秒，偏差与耗时用毫秒浮点。
 type RunRecord struct {
 	RunID  string `json:"run_id"`
@@ -75,7 +72,6 @@ type RunRecord struct {
 // Meta 是调度侧提供的运行元数据。
 type Meta struct {
 	TaskID      string
-	Mode        string
 	RunID       string
 	ScheduledMs int64
 	FiredMs     int64
@@ -89,7 +85,7 @@ func (m Meta) record(status string) RunRecord {
 	return RunRecord{
 		RunID:       m.RunID,
 		TaskID:      m.TaskID,
-		Mode:        m.Mode,
+		Mode:        ModeLua,
 		Status:      status,
 		ScheduledMs: m.ScheduledMs,
 		FiredMs:     m.FiredMs,
@@ -335,7 +331,7 @@ func (h *History) pruneLocked(now time.Time) []RunRecord {
 	return removed
 }
 
-// sweepLogs 清理超出保留期的运行日志、截断超限的 serve.log，按 logSweepInterval 节流。
+// sweepLogs 清理超出保留期的运行日志，按 logSweepInterval 节流。
 func (h *History) sweepLogs(now time.Time) {
 	h.mu.Lock()
 	if !h.lastSweep.IsZero() && now.Sub(h.lastSweep) < logSweepInterval {
@@ -347,7 +343,6 @@ func (h *History) sweepLogs(now time.Time) {
 	h.mu.Unlock()
 
 	sweepLogFiles(h.dir, cutoff)
-	trimServeLogs(h.dir, maxServeLogBytes)
 }
 
 // appendHistoryLine 往 JSONL 追加一行运行记录。

@@ -30,11 +30,8 @@ type RunLog struct {
 	firstErr error
 }
 
-// serveLogName 是 serve 进程运行时诊断的日志文件名。
-const serveLogName = "serve.log"
-
-// maxServeLogBytes 是单个 serve.log 的大小上限，超出时只保留尾部。
-const maxServeLogBytes = 1 << 20
+// maxLineBytes 是单行输出的最大长度，超过的部分读完丢弃并在行尾标记截断。
+const maxLineBytes = 1 << 20
 
 // logTailMaxBytes 是一次尾部读取在内存里最多保留的字节数。
 const logTailMaxBytes = 4 << 20
@@ -344,17 +341,7 @@ func (r *Runner) ClearLog(taskID, runID string) error {
 	return nil
 }
 
-// RemoveLogs 删除任务的全部运行日志目录 logs/<task-id>；目录不存在时视为已删完。
-func (r *Runner) RemoveLogs(taskID string) error {
-	dir := filepath.Join(r.dir, "logs", safeSegment(taskID))
-	if err := os.RemoveAll(dir); err != nil {
-		return fmt.Errorf("删除任务 %s 的日志目录 %s 失败: %w", taskID, dir, err)
-	}
-	return nil
-}
-
 // sweepLogFiles 删除 logs/<task-id>/ 下修改时间早于 cutoff 的运行日志。
-// serve.log 不按时间删，改由 trimServeLogs 截断尾部。
 func sweepLogFiles(root string, cutoff time.Time) {
 	logsDir := filepath.Join(root, "logs")
 	taskDirs, err := os.ReadDir(logsDir)
@@ -375,7 +362,7 @@ func sweepLogFiles(root string, cutoff time.Time) {
 			continue
 		}
 		for _, file := range files {
-			if file.IsDir() || file.Name() == serveLogName {
+			if file.IsDir() {
 				continue
 			}
 			info, err := file.Info()
@@ -392,58 +379,7 @@ func sweepLogFiles(root string, cutoff time.Time) {
 	}
 }
 
-// trimServeLogs 把所有超限的 serve.log 截断到只保留尾部 maxBytes 字节。
-func trimServeLogs(root string, maxBytes int64) {
-	matches, err := filepath.Glob(filepath.Join(root, "logs", "*", serveLogName))
-	if err != nil {
-		log.Printf("清理 serve 日志时匹配 %s 失败: %v", filepath.Join(root, "logs"), err)
-		return
-	}
-	for _, path := range matches {
-		trimFileTail(path, maxBytes)
-	}
-}
-
-// trimFileTail 把超限文件截断成只保留尾部 maxBytes 字节，并从第一个换行之后开始。
-func trimFileTail(path string, maxBytes int64) {
-	info, err := os.Stat(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			log.Printf("截断日志 %s 失败: %v", path, err)
-		}
-		return
-	}
-	if info.Size() <= maxBytes {
-		return
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		log.Printf("截断日志 %s 失败: %v", path, err)
-		return
-	}
-	tail := make([]byte, maxBytes)
-	_, readErr := file.ReadAt(tail, info.Size()-maxBytes)
-	file.Close()
-	if readErr != nil && !errors.Is(readErr, io.EOF) {
-		log.Printf("截断日志 %s 失败: %v", path, readErr)
-		return
-	}
-	if idx := bytes.IndexByte(tail, '\n'); idx >= 0 && idx+1 < len(tail) {
-		tail = tail[idx+1:]
-	}
-	out, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		log.Printf("截断日志 %s 失败: %v", path, err)
-		return
-	}
-	defer out.Close()
-	if _, err := out.Write(tail); err != nil {
-		log.Printf("截断日志 %s 失败: %v", path, err)
-	}
-}
-
-// readBoundedLine 读取一行，超过 max 字节的部分读完丢弃并标记 truncated：
-// 管道必须一直被排空，否则子进程会因写满缓冲区而阻塞。
+// readBoundedLine 读取一行，超过 max 字节的部分读完丢弃并标记 truncated。
 // 返回的内容不含行尾换行符；err 为 io.EOF 表示已读到文件结束。
 func readBoundedLine(r *bufio.Reader, max int) (line []byte, truncated bool, err error) {
 	for {
@@ -472,7 +408,7 @@ func trimLineEnd(line []byte) []byte {
 }
 
 // truncateLine 把超过 maxLineBytes 的单行截断并标记。
-// exec 与 serve 侧由 readBoundedLine 完成，Lua 在面板进程内直接产生行，要按同一上限截断。
+// Lua 在面板进程内直接产生行，要按同样的上限截断。
 func truncateLine(line string) string {
 	if len(line) <= maxLineBytes {
 		return line

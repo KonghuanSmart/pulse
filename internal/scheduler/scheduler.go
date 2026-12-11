@@ -32,7 +32,7 @@ const (
 	maxConcurrentRuns = 8
 )
 
-// Handler 接收一次触发。实现方负责按任务模式分派 runner。
+// Handler 接收一次触发，把任务交给 runner 执行。
 type Handler interface {
 	Fire(ctx context.Context, req runner.FireRequest)
 }
@@ -94,19 +94,19 @@ func (s *Scheduler) SetTasks(tasks []task.Task) {
 			continue
 		}
 		if t.Unavailable != "" {
-			log.Printf("任务 %s（%s）不可用，跳过调度: %s", t.Describe.Name, t.ID, t.Unavailable)
+			log.Printf("任务 %s（%s）不可用，跳过调度: %s", t.Spec.Name, t.ID, t.Unavailable)
 			continue
 		}
 		sched, err := cron.Parse(t.Cron())
 		if err != nil {
-			log.Printf("任务 %s（%s）的 cron 无法解析，跳过调度: %v", t.Describe.Name, t.ID, err)
+			log.Printf("任务 %s（%s）的 cron 无法解析，跳过调度: %v", t.Spec.Name, t.ID, err)
 			continue
 		}
 		next := nextFire(sched, now)
 		if next.IsZero() {
 			// 解析通过但永远匹配不到（例如 2 月 30 日）：留在表里只会显示一个零值时刻，
 			// 任务静默不触发，所以这里告警并跳过。保存这类表达式时已被校验拦下。
-			log.Printf("任务 %s（%s）的 cron %q 永远不会触发，跳过调度", t.Describe.Name, t.ID, t.Cron())
+			log.Printf("任务 %s（%s）的 cron %q 永远不会触发，跳过调度", t.Spec.Name, t.ID, t.Cron())
 			continue
 		}
 		entries = append(entries, &entry{task: t, sched: sched, next: next})
@@ -180,7 +180,7 @@ func (s *Scheduler) Next() (time.Time, string, bool) {
 			continue
 		}
 		if !found || e.next.Before(at) {
-			at, name, found = e.next, e.task.Describe.Name, true
+			at, name, found = e.next, e.task.Spec.Name, true
 		}
 	}
 	return at, name, found
@@ -253,7 +253,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				log.Printf("任务 %s（%s）等待目标时刻失败: %v", e.task.Describe.Name, e.task.ID, err)
+				log.Printf("任务 %s（%s）等待目标时刻失败: %v", e.task.Spec.Name, e.task.ID, err)
 				continue
 			}
 			if s.fire(ctx, e, e.next, fired) && !waitFor(timer, 0, s.wake, ctx) {
@@ -314,7 +314,7 @@ func (s *Scheduler) calibrateAsync(ctx context.Context) {
 // 的 started 与下一次触发都从这一刻算，不会把等待名额的时间显示成准时。
 func (s *Scheduler) fire(ctx context.Context, e *entry, scheduled, fired time.Time) bool {
 	if !s.current(e) {
-		log.Printf("任务 %s（%s）已不在调度表中，丢弃本次触发", e.task.Describe.Name, e.task.ID)
+		log.Printf("任务 %s（%s）已不在调度表中，丢弃本次触发", e.task.Spec.Name, e.task.ID)
 		return false
 	}
 
@@ -340,21 +340,21 @@ func (s *Scheduler) fire(ctx context.Context, e *entry, scheduled, fired time.Ti
 func (s *Scheduler) dispatchFire(ctx context.Context, e *entry, scheduled, started time.Time) bool {
 	// 等名额期间任务可能已被删除或停用。
 	if !s.current(e) {
-		log.Printf("任务 %s（%s）已不在调度表中，丢弃本次触发", e.task.Describe.Name, e.task.ID)
+		log.Printf("任务 %s（%s）已不在调度表中，丢弃本次触发", e.task.Spec.Name, e.task.ID)
 		return false
 	}
 	if s.Paused() {
 		// 等待目标时刻期间被暂停：本次触发不发出，只排下一次。
-		log.Printf("调度已暂停，跳过任务 %s（%s）的本次触发", e.task.Describe.Name, e.task.ID)
+		log.Printf("调度已暂停，跳过任务 %s（%s）的本次触发", e.task.Spec.Name, e.task.ID)
 		return false
 	}
 	params, err := e.task.RunParams()
 	if err != nil {
-		log.Printf("任务 %s（%s）本次触发跳过: %v", e.task.Describe.Name, e.task.ID, err)
+		log.Printf("任务 %s（%s）本次触发跳过: %v", e.task.Spec.Name, e.task.ID, err)
 		return false
 	}
 	if !s.markBusy(e.task.ID) {
-		log.Printf("任务 %s（%s）上一次运行尚未结束，跳过本次触发", e.task.Describe.Name, e.task.ID)
+		log.Printf("任务 %s（%s）上一次运行尚未结束，跳过本次触发", e.task.Spec.Name, e.task.ID)
 		return false
 	}
 
@@ -363,7 +363,6 @@ func (s *Scheduler) dispatchFire(ctx context.Context, e *entry, scheduled, start
 		Params: params,
 		Meta: runner.Meta{
 			TaskID:      e.task.ID,
-			Mode:        string(e.task.Mode),
 			RunID:       runner.NewRunID(started),
 			ScheduledMs: scheduled.UnixMilli(),
 			FiredMs:     started.UnixMilli(),

@@ -11,6 +11,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/service"
 )
 
@@ -72,7 +73,7 @@ func (p *Page) railHead(c *ui.Context, tk *theme.Tokens) {
 		for _, t := range p.tasks {
 			options = append(options, field.SelectOption{
 				Value: t.ID,
-				Label: t.Name + " (" + string(t.Kind) + ")",
+				Label: t.Name,
 			})
 		}
 		selected := p.taskID
@@ -152,9 +153,6 @@ func (p *Page) runCard(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
 }
 
 func modeTag(c *ui.Context, tk *theme.Tokens, mode string) ui.Element {
-	if mode == "" {
-		mode = "exec"
-	}
 	tag := ui.Row(c).Height(18).PaddingX(5).Radius(tk.BorderRadiusXS).
 		AlignItems(ui.Center).Shrink(0).Background(tk.FillTertiary)
 	tag.Children(func() {
@@ -164,6 +162,21 @@ func modeTag(c *ui.Context, tk *theme.Tokens, mode string) ui.Element {
 	return tag
 }
 
+// qrWaitingTag 返回等扫码阶段的标签配色：待扫码与已扫码用警告色，过期用错误色。
+// 已确认或没有二维码时返回 false，仍按运行状态本身着色。
+func qrWaitingTag(r service.RunRow) (display.TagColor, bool) {
+	if !r.Active || r.QR == nil {
+		return display.TagGray, false
+	}
+	switch r.QR.Status {
+	case luaexec.QRPending, luaexec.QRScanned:
+		return display.TagWarning, true
+	case luaexec.QRExpired:
+		return display.TagError, true
+	}
+	return display.TagGray, false
+}
+
 func statusTag(c *ui.Context, r service.RunRow) ui.Element {
 	color := display.TagGray
 	switch r.Status {
@@ -171,10 +184,11 @@ func statusTag(c *ui.Context, r service.RunRow) ui.Element {
 		color = display.TagProcessing
 	case service.StatusOK:
 		color = display.TagSuccess
-	case service.StatusFailed, service.StatusServeAbnormal:
+	case service.StatusFailed:
 		color = display.TagError
-	case service.StatusSkipped:
-		color = display.TagWarning
+	}
+	if qrColor, waiting := qrWaitingTag(r); waiting {
+		color = qrColor
 	}
 	label := r.StatusText
 	if label == "" {
@@ -188,6 +202,9 @@ func statusTag(c *ui.Context, r service.RunRow) ui.Element {
 }
 
 func runLabel(r service.RunRow) string {
+	if _, waiting := qrWaitingTag(r); waiting {
+		return r.StatusText
+	}
 	switch r.Status {
 	case service.StatusRunning:
 		return "运行中"
@@ -197,10 +214,6 @@ func runLabel(r service.RunRow) string {
 		return "失败"
 	case service.StatusCanceled:
 		return "已取消"
-	case service.StatusSkipped:
-		return "跳过"
-	case service.StatusServeAbnormal:
-		return "serve 异常"
 	}
 	return "未运行"
 }

@@ -21,6 +21,9 @@ func (rt *taskRuntime) installPulse() {
 	pulse.RawSetString("info", l.NewFunction(rt.luaLog("out")))
 	pulse.RawSetString("warn", l.NewFunction(rt.luaLog("err")))
 	pulse.RawSetString("error", l.NewFunction(rt.luaLog("err")))
+	pulse.RawSetString("emit", l.NewFunction(rt.luaEmit))
+	pulse.RawSetString("event", readOnlyTable(l, "pulse.event", eventConstants))
+	pulse.RawSetString("qr_status", readOnlyTable(l, "pulse.qr_status", qrStatusConstants))
 	pulse.RawSetString("now_ms", l.NewFunction(rt.luaNowMs))
 	pulse.RawSetString("sleep", l.NewFunction(rt.luaSleep))
 	pulse.RawSetString("wait_until", l.NewFunction(rt.luaWaitUntil))
@@ -79,6 +82,12 @@ func (rt *taskRuntime) installPulse() {
 	storeTable.RawSetString("set", l.NewFunction(rt.luaStoreSet))
 	storeTable.RawSetString("del", l.NewFunction(rt.luaStoreDel))
 	pulse.RawSetString("store", storeTable)
+
+	secretTable := l.NewTable()
+	secretTable.RawSetString("get", l.NewFunction(rt.luaSecretGet))
+	secretTable.RawSetString("set", l.NewFunction(rt.luaSecretSet))
+	secretTable.RawSetString("del", l.NewFunction(rt.luaSecretDel))
+	pulse.RawSetString("secret", secretTable)
 
 	fsTable := l.NewTable()
 	fsTable.RawSetString("read", l.NewFunction(rt.luaFSRead))

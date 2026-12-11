@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/runner"
 	"pulse/internal/task"
 )
@@ -19,13 +20,11 @@ var beijingZone = time.FixedZone("UTC+8", beijingOffset)
 type Status string
 
 const (
-	StatusNone          Status = ""
-	StatusRunning       Status = "running"
-	StatusOK            Status = "ok"
-	StatusFailed        Status = "failed"
-	StatusCanceled      Status = "canceled"
-	StatusSkipped       Status = "skipped"
-	StatusServeAbnormal Status = "serve_abnormal"
+	StatusNone     Status = ""
+	StatusRunning  Status = "running"
+	StatusOK       Status = "ok"
+	StatusFailed   Status = "failed"
+	StatusCanceled Status = "canceled"
 )
 
 type ParamRow struct {
@@ -42,9 +41,6 @@ type ParamRow struct {
 type TaskRow struct {
 	ID           string     `json:"id"`
 	Name         string     `json:"name"`
-	Kind         task.Kind  `json:"kind"`
-	Mode         task.Mode  `json:"mode"`
-	ModeCap      task.Mode  `json:"modeCap"`
 	Cron         string     `json:"cron"`
 	Enabled      bool       `json:"enabled"`
 	Running      bool       `json:"running"`
@@ -55,7 +51,6 @@ type TaskRow struct {
 	StatusText   string     `json:"statusText"`
 	SkewMs       *float64   `json:"skewMs"`
 	Duration     string     `json:"duration"`
-	ServeState   string     `json:"serveState"`
 	Unavailable  string     `json:"unavailable"`
 	Path         string     `json:"path"`
 	Params       []ParamRow `json:"params"`
@@ -79,39 +74,40 @@ type TaskEdit struct {
 	ID     string            `json:"id"`
 	Name   string            `json:"name"`
 	Cron   string            `json:"cron"`
-	Mode   task.Mode         `json:"mode"`
 	Values map[string]string `json:"values"`
 }
 
-type ProbeInfo struct {
-	Path       string       `json:"path"`
-	Kind       task.Kind    `json:"kind"`
-	Name       string       `json:"name"`
-	Cron       string       `json:"cron"`
-	Desc       string       `json:"desc"`
-	Mode       task.Mode    `json:"mode"`
-	TimeoutSec int          `json:"timeoutSec"`
-	Protocol   int          `json:"protocol"`
-	Params     []ParamRow   `json:"params"`
+// RunQRRow 是运行中二维码的界面数据：Status 取 pending / scanned / confirmed / expired，
+// Waiting 表示这次运行还在等用户扫码或确认，ExpiresAtMs 是倒计时的终点（UTC 毫秒，
+// 0 表示不展示倒计时）。运行结束后整条状态消失。
+type RunQRRow struct {
+	Value       string `json:"value"`
+	Title       string `json:"title,omitempty"`
+	Hint        string `json:"hint,omitempty"`
+	Status      string `json:"status"`
+	ExpiresIn   int    `json:"expiresIn,omitempty"`
+	ExpiresAtMs int64  `json:"expiresAtMs,omitempty"`
+	Waiting     bool   `json:"waiting"`
 }
 
 type RunRow struct {
-	ID          string   `json:"id"`
-	TaskID      string   `json:"taskId"`
-	Mode        string   `json:"mode"`
-	Status      Status   `json:"status"`
-	StatusText  string   `json:"statusText"`
-	Time        string   `json:"time"`
-	FiredMs     int64    `json:"firedMs"`
-	FinishedMs  int64    `json:"finishedMs"`
-	ScheduledMs int64    `json:"scheduledMs"`
-	Duration    string   `json:"duration"`
-	Code        string   `json:"code"`
-	Manual      bool     `json:"manual"`
-	SkewMs      *float64 `json:"skew"`
-	TaskSkewMs  *float64 `json:"taskSkew"`
-	Error       string   `json:"error,omitempty"`
-	Active      bool     `json:"active"`
+	ID          string    `json:"id"`
+	TaskID      string    `json:"taskId"`
+	Mode        string    `json:"mode"`
+	Status      Status    `json:"status"`
+	StatusText  string    `json:"statusText"`
+	Time        string    `json:"time"`
+	FiredMs     int64     `json:"firedMs"`
+	FinishedMs  int64     `json:"finishedMs"`
+	ScheduledMs int64     `json:"scheduledMs"`
+	Duration    string    `json:"duration"`
+	Code        string    `json:"code"`
+	Manual      bool      `json:"manual"`
+	SkewMs      *float64  `json:"skew"`
+	TaskSkewMs  *float64  `json:"taskSkew"`
+	Error       string    `json:"error,omitempty"`
+	Active      bool      `json:"active"`
+	QR          *RunQRRow `json:"qr,omitempty"`
 }
 
 type LogLineView struct {
@@ -130,6 +126,7 @@ type RunOutput struct {
 	Total   int           `json:"total"`
 	Dropped int           `json:"dropped"`
 	Limit   int           `json:"limit"`
+	QR      *RunQRRow     `json:"qr,omitempty"`
 }
 
 func statusOf(rec runner.RunRecord) Status {
@@ -138,10 +135,6 @@ func statusOf(rec runner.RunRecord) Status {
 		return StatusOK
 	case runner.StatusCanceled:
 		return StatusCanceled
-	case runner.StatusSkipped:
-		return StatusSkipped
-	case runner.StatusAbnormal:
-		return StatusFailed
 	default:
 		return StatusFailed
 	}
@@ -153,33 +146,12 @@ func statusText(rec runner.RunRecord) string {
 		return "成功"
 	case runner.StatusTimeout:
 		return "超时"
-	case runner.StatusProtocol:
-		return "协议违规"
 	case runner.StatusCanceled:
 		return "已取消"
-	case runner.StatusSkipped:
-		return "跳过"
-	case runner.StatusAbnormal:
-		return "异常"
 	case "":
 		return "未运行"
 	default:
 		return "失败"
-	}
-}
-
-func serveStateLabel(state runner.ServeState) string {
-	switch state {
-	case runner.ServeStarting:
-		return "启动中"
-	case runner.ServeReady:
-		return "待命"
-	case runner.ServeBackoff:
-		return "退避重启"
-	case runner.ServeAbnormal:
-		return "异常（已暂停）"
-	default:
-		return "未启动"
 	}
 }
 
@@ -272,8 +244,8 @@ func percentile(values []float64, p float64) float64 {
 func floatPtr(v float64) *float64 { return &v }
 
 func paramRows(tk task.Task) []ParamRow {
-	out := make([]ParamRow, 0, len(tk.Describe.Params))
-	for _, p := range tk.Describe.Params {
+	out := make([]ParamRow, 0, len(tk.Spec.Params))
+	for _, p := range tk.Spec.Params {
 		label := p.Label
 		if label == "" {
 			label = p.Key
@@ -296,14 +268,11 @@ func paramRows(tk task.Task) []ParamRow {
 	return out
 }
 
-// taskRow 把注册表里的任务与它的最近一次运行整理成任务表的一行。
+// taskRow 把任务表里的任务与它的最近一次运行整理成任务表的一行。
 func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running map[string]bool, now time.Time) TaskRow {
 	row := TaskRow{
 		ID:          tk.ID,
 		Name:        tk.Name(),
-		Kind:        tk.KindResolved(),
-		Mode:        effectiveMode(tk),
-		ModeCap:     tk.Describe.Mode,
 		Cron:        tk.Cron(),
 		Enabled:     tk.Enabled,
 		Running:     running[tk.ID],
@@ -312,7 +281,7 @@ func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running m
 		StatusText:  "未运行",
 		Duration:    "—",
 		Unavailable: tk.Unavailable,
-		Path:        tk.Path,
+		Path:        tk.Dir,
 		Params:      paramRows(tk),
 	}
 
@@ -324,10 +293,6 @@ func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running m
 				row.CountdownSec = int(d / time.Second)
 			}
 		}
-	}
-
-	if serveState, hasServe := c.ServeState(tk.ID); hasServe {
-		row.ServeState = serveStateLabel(serveState)
 	}
 
 	rec, hasRec := last[tk.ID]
@@ -348,10 +313,6 @@ func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running m
 		row.Status = StatusFailed
 		row.StatusText = "不可用"
 	}
-	if state, ok := c.ServeState(tk.ID); ok && state == runner.ServeAbnormal && !row.Running {
-		row.Status = StatusServeAbnormal
-		row.StatusText = "serve 异常"
-	}
 	return row
 }
 
@@ -370,14 +331,34 @@ func (c *Core) taskRows() ([]TaskRow, error) {
 	return rows, nil
 }
 
+// waitingStatusText 把二维码等待阶段的运行状态写成列表里的文案；
+// 已确认或没有二维码时仍是正常的「运行中」。
+func waitingStatusText(qr *RunQRRow) string {
+	if qr == nil {
+		return "运行中"
+	}
+	switch qr.Status {
+	case luaexec.QRPending:
+		return "等待扫码"
+	case luaexec.QRScanned:
+		return "已扫码待确认"
+	case luaexec.QRExpired:
+		return "扫码已过期"
+	}
+	return "运行中"
+}
+
+// activeRunRow 把一次活动运行整理成运行列表的一行：等扫码的运行按二维码阶段改文案，
+// 但仍是活动运行，Status、Active 与计时口径都不变。
 func activeRunRow(run *ActiveRun) RunRow {
 	fired := run.Started.UnixMilli()
+	qr := run.QR()
 	return RunRow{
 		ID:          run.RunID,
 		TaskID:      run.TaskID,
-		Mode:        modeLabel(run.Mode),
+		Mode:        modeLabel(runner.ModeLua),
 		Status:      StatusRunning,
-		StatusText:  "运行中",
+		StatusText:  waitingStatusText(qr),
 		Time:        formatStampMs(fired),
 		FiredMs:     fired,
 		ScheduledMs: run.Scheduled,
@@ -385,6 +366,7 @@ func activeRunRow(run *ActiveRun) RunRow {
 		Code:        "—",
 		Manual:      run.Manual,
 		Active:      true,
+		QR:          qr,
 	}
 }
 
@@ -415,7 +397,7 @@ func recordRow(rec runner.RunRecord) RunRow {
 
 func modeLabel(mode string) string {
 	if mode == "" {
-		return string(task.ModeExec)
+		return runner.ModeLua
 	}
 	return mode
 }

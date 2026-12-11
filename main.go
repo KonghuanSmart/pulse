@@ -18,15 +18,11 @@ import (
 )
 
 const (
-	// shutdownGrace 是退出时清理工作的总预算：先等进行中的运行收尾落盘，再关 serve 子进程。
-	// 它要覆盖 runDrainGrace 加上关闭 serve 自身的耗时（serve 包内等退出的 3s 与等强杀的
-	// 5s 都受这个 ctx 约束），所以比留给运行的两段之和再宽一些。
-	shutdownGrace = 12 * time.Second
-	// runDrainGrace 是总预算里留给进行中运行的上限。取消后一次 exec 运行最坏要先等
-	// graceKillTimeout(5s) 强杀进程树，再等 pipeDrainGrace(1s) 排空输出管道，最后才写运行
-	// 记录，所以不能短于 6s；这里取 7s，多出的 1s 留给落盘与 goroutine 调度。
-	// 超过这个时间只记日志，不阻塞退出。
-	runDrainGrace = 7 * time.Second
+	// shutdownGrace 是退出时清理工作的总预算：等进行中的 Lua 运行收尾并落盘。
+	shutdownGrace = 10 * time.Second
+	// runDrainGrace 是总预算里留给进行中运行的上限。Lua 运行在收到取消后会很快
+	// 结束并写下运行记录；没等到就记日志退出，不阻塞进程退出。
+	runDrainGrace = 8 * time.Second
 )
 
 var (
@@ -102,21 +98,18 @@ func main() {
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		// 先标记退出，主窗口的关闭拦截就不会把窗口收进托盘。
 		quitting = true
-		// 先停调度、采样与目录监听，等进行中的运行收尾，再同步关掉所有 serve 子进程。
+		// 先停调度、采样与目录监听，等进行中的运行收尾。
 		// quit 监听器返回后进程可能立即结束，清理必须在监听器里做完。
 		cancel()
 		shutdownCtx, done := context.WithTimeout(context.Background(), shutdownGrace)
 		defer done()
-		// 被取消的 exec/Lua 运行还要走完收尾并把运行记录写进 runs.jsonl；
+		// 被取消的 Lua 运行还要走完收尾并把运行记录写进 runs.jsonl；
 		// 进程先退出的话这次运行会从历史里消失。等不到就按超时强退。
 		drainCtx, cancelDrain := context.WithTimeout(shutdownCtx, runDrainGrace)
 		if !core.WaitRuns(drainCtx) {
 			log.Printf("仍有 %d 个运行未在 %s 内结束，不再等待", core.RunningCount(), runDrainGrace)
 		}
 		cancelDrain()
-		if err := dispatch.Shutdown(shutdownCtx); err != nil {
-			log.Printf("关闭 serve 进程失败: %v", err)
-		}
 	})
 
 	mygo.App.WhenReady(func() {
@@ -145,7 +138,6 @@ func main() {
 			})
 		}
 
-		dispatch.Start(ctx)
 		go sched.Run(ctx)
 		go sampler.Run(ctx)
 		core.Start(ctx)

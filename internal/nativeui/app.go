@@ -20,6 +20,7 @@ const (
 	syncInterval   = time.Second
 	detailRunLimit = 3
 	sidebarWidth   = 232
+	qrRunLimit     = 256
 )
 
 var beijingZone = time.FixedZone("UTC+8", 8*60*60)
@@ -68,16 +69,18 @@ type App struct {
 	writeGen uint64
 
 	search string
-	kind   string
 	status int
 
 	detail  detailState
-	add     addState
 	servers serversState
 
 	confirm     *confirmSpec
 	confirmOpen bool
 	confirmBusy bool
+
+	create createState
+
+	qr qrGate
 
 	logsPage     *logs.Page
 	clockPage    *clockpage.Page
@@ -85,7 +88,7 @@ type App struct {
 }
 
 func New(pulse *service.Pulse) *App {
-	a := &App{pulse: pulse, kind: "all"}
+	a := &App{pulse: pulse}
 	a.logsPage = logs.New(a)
 	a.clockPage = clockpage.New(a)
 	a.settingsPage = settings.New(a)
@@ -107,11 +110,12 @@ func (a *App) View(c *ui.Context) {
 			a.sidebar(c, tk)
 			a.mainArea(c, tk)
 		})
-		feedback.ToastHost(c, feedback.ToastHostProps{})
+		feedback.ToastHost(c, feedback.ToastHostProps{Placement: feedback.ToastTopRight})
 		a.modalDetail(c, tk)
-		a.modalAdd(c, tk)
 		a.modalServers(c, tk)
 		a.modalConfirm(c, tk)
+		a.modalCreate(c, tk)
+		a.modalQR(c, tk)
 	})
 }
 
@@ -137,6 +141,7 @@ func (a *App) sync() {
 	go func() {
 		list, listErr := a.pulse.ListTasks()
 		state, clockErr := a.pulse.ClockState()
+		runs, runsErr := a.pulse.ListRuns("", qrRunLimit)
 		var detail service.TaskDetail
 		var detailErr error
 		if detailID != "" {
@@ -157,6 +162,11 @@ func (a *App) sync() {
 				a.toastError("加载授时状态失败", clockErr)
 			} else {
 				a.clock = state
+			}
+			if runsErr != nil {
+				a.toastError("刷新扫码状态失败", runsErr)
+			} else {
+				a.qr.adopt(runs, a.tasks.Tasks)
 			}
 			if detailID != "" {
 				a.adoptDetail(detailID, detail, detailErr)

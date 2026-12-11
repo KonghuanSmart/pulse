@@ -9,7 +9,6 @@ const (
 	ReasonScan     ChangeReason = "scan"
 	ReasonRegistry ChangeReason = "registry"
 	ReasonRun      ChangeReason = "run"
-	ReasonServe    ChangeReason = "serve"
 	ReasonSettings ChangeReason = "settings"
 	ReasonPause    ChangeReason = "pause"
 )
@@ -52,7 +51,7 @@ type PageRequestedEvent struct {
 	Page string `json:"page"`
 }
 
-// TasksChanged 在任务注册表、调度状态或运行状态变化时推给页面。
+// TasksChanged 在任务表、调度状态或运行状态变化时推给页面。
 var TasksChanged = mygo.NewEvent[TasksChangedEvent]("tasks-changed")
 
 // RunsChanged 在一次运行开始或结束时推给页面。

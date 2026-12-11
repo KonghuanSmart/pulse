@@ -27,8 +27,9 @@ func (a *App) askConfirm(spec *confirmSpec) {
 
 func (a *App) askDelete(t service.TaskRow) {
 	a.askConfirm(&confirmSpec{
-		title:     "删除任务「" + t.Name + "」？",
-		message:   "将一并删除该任务的全部运行历史、日志目录和磁盘上的任务文件：" + t.Path + "。此操作不可恢复。",
+		title: "删除任务「" + t.Name + "」？",
+		message: "将删除整个任务目录（含 app.lua、task.json 与目录内其它文件）：" + t.Path +
+			"，并清除它的运行历史与运行日志、pulse.store 持久化数据、pulse.secret 凭据。此操作不可恢复。",
 		okText:    "删除任务",
 		busyText:  "删除中…",
 		failTitle: "删除任务失败",

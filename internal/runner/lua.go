@@ -33,12 +33,9 @@ type LuaRequest struct {
 }
 
 // RunLua 在面板进程内跑一次 Lua 任务并返回运行记录。
-// 与 RunExec 一样，任务自身失败体现在 RunRecord.Status，只有写日志、写历史失败才返回 error。
+// 任务自身失败体现在 RunRecord.Status，只有写日志、写历史失败才返回 error。
 func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err error) {
 	meta := req.Meta
-	if meta.Mode == "" {
-		meta.Mode = string(task.ModeExec)
-	}
 	log, err := openRunLog(r.dir, meta.TaskID, meta.RunID)
 	if err != nil {
 		return RunRecord{}, err
@@ -49,7 +46,7 @@ func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err
 		}
 	}()
 
-	timeout := time.Duration(req.Task.Describe.TimeoutSec) * time.Second
+	timeout := time.Duration(req.Task.Spec.TimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = defaultLuaTimeout
 	}
@@ -63,10 +60,14 @@ func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err
 		TargetMs:   meta.ScheduledMs,
 		Params:     req.Params,
 		OnLine: func(stream, line string) {
-			line = truncateLine(line)
-			log.WriteLine(stream, line)
+			// 事件行落盘前把二维码内容换成占位文本；界面拿到的仍是原值。
+			logged := line
+			if stream == luaexec.EventStream {
+				logged = luaexec.RedactEvent(line)
+			}
+			log.WriteLine(stream, truncateLine(logged))
 			if req.OnLine != nil {
-				req.OnLine(stream, line)
+				req.OnLine(stream, truncateLine(line))
 			}
 		},
 	})

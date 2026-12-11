@@ -49,7 +49,7 @@ func (p *Page) scanDirField(c *ui.Context, tk *theme.Tokens, fault string) {
 		fieldLabel(c, tk, "任务扫描源目录", "(绝对路径)")
 		in := field.Input(c, &p.scanDir, field.InputProps{Invalid: fault != ""})
 		in.Font("monospace")
-		fieldDesc(c, tk, "自动扫描该目录下的 .lua 脚本及带元数据的可执行二进制文件")
+		fieldDesc(c, tk, "自动扫描该目录下的任务目录（每个任务一个目录，入口为 app.lua，元数据在同目录的 task.json）")
 		fieldErr(c, tk, fault)
 	})
 }

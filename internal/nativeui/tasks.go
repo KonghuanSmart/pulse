@@ -22,8 +22,8 @@ var statusFilters = []string{"全部", "已启用", "运行中", "异常", "已�
 
 func (a *App) pageTasks(c *ui.Context, tk *theme.Tokens) {
 	pageHeader(c, tk, "任务运控中心", func() {
-		if iconButton(c, "添加任务", lucide.Plus(), action.ButtonProps{Variant: action.Primary}).Clicked() {
-			a.openAdd()
+		if b := iconButton(c, "新建任务", lucide.Plus(), action.ButtonProps{Variant: action.Primary, Size: theme.Small}); b.Clicked() {
+			a.openCreate()
 		}
 	})
 	rows := a.filterTasks()
@@ -176,17 +176,9 @@ func (a *App) taskToolbar(c *ui.Context, tk *theme.Tokens, rows []service.TaskRo
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 			ui.Box(c).Width(240).Children(func() {
 				field.SearchBar(c, &a.search, field.SearchBarProps{
-					Placeholder: "搜索任务名称或文件路径...",
+					Placeholder: "搜索任务名称...",
 					Size:        theme.Small,
 				})
-			})
-			field.Select(c, &a.kind, field.SelectProps{
-				Options: []field.SelectOption{
-					{Value: "all", Label: "全部类型 (Lua / Exe)"},
-					{Value: "lua", Label: "Lua 脚本"},
-					{Value: "exe", Label: "Exe 原生程序"},
-				},
-				Size: theme.Small,
 			})
 			action.Segmented(c, &a.status, labels, action.SegmentedProps{Size: theme.Small})
 		})
@@ -216,6 +208,10 @@ func (a *App) taskToolbar(c *ui.Context, tk *theme.Tokens, rows []service.TaskRo
 
 func (a *App) taskList(c *ui.Context, tk *theme.Tokens, rows []service.TaskRow) {
 	if len(rows) == 0 {
+		if len(a.tasks.Tasks) == 0 {
+			a.emptyTasks(c, tk)
+			return
+		}
 		deck := layout.Block(c, layout.BlockProps{Variant: layout.BlockOutlined})
 		deck.Padding(60, 24)
 		deck.Children(func() {
@@ -225,7 +221,6 @@ func (a *App) taskList(c *ui.Context, tk *theme.Tokens, rows []service.TaskRow) 
 				Action: func() {
 					if b := action.Button(c, "清除当前筛选条件", action.ButtonProps{Size: theme.Small}); b.Clicked() {
 						a.search = ""
-						a.kind = "all"
 						a.status = 0
 					}
 				},
@@ -251,9 +246,26 @@ func (a *App) taskList(c *ui.Context, tk *theme.Tokens, rows []service.TaskRow) 
 	})
 }
 
+func (a *App) emptyTasks(c *ui.Context, tk *theme.Tokens) {
+	deck := layout.Block(c, layout.BlockProps{Variant: layout.BlockOutlined})
+	deck.Padding(60, 24)
+	deck.Children(func() {
+		display.Empty(c, display.EmptyProps{
+			Icon:        lucide.FolderPlus(),
+			Title:       "还没有任务",
+			Description: "每个任务是 tasks/ 下的一个目录：app.lua 放脚本，task.json 放调度与参数。",
+			Action: func() {
+				if b := action.Button(c, "新建任务", action.ButtonProps{Variant: action.Primary, Size: theme.Small}); b.Clicked() {
+					a.openCreate()
+				}
+			},
+		})
+	})
+}
+
 func (a *App) taskCard(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
 	card := layout.Block(c.Key(t.ID), layout.BlockProps{Variant: layout.BlockOutlined, Clickable: true})
-	card.MinHeight(264).Clip()
+	card.Clip()
 	if t.Running {
 		card.Border(1, tk.Primary)
 	}
@@ -276,9 +288,9 @@ func (a *App) cardTop(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
 	block := ui.Column(c).Padding(16, 16, 12, 16).Gap(8)
 	block.Children(func() {
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			emblem := ui.Row(c).Size(36, 36).Radius(10).Center().Shrink(0).Background(kindFill(tk, t.Kind))
+			emblem := ui.Row(c).Size(36, 36).Radius(10).Center().Shrink(0).Background(tk.OrangeFillTertiary)
 			emblem.Children(func() {
-				ui.Icon(c, kindIcon(t.Kind)).FontSize(20).TextColor(kindColor(tk, t.Kind))
+				ui.Icon(c, lucide.FileCode()).FontSize(20).TextColor(tk.Orange)
 				st, _ := taskStatus(t)
 				ui.Box(c).Absolute().Right(-3).Top(-3).Size(9, 9).Radius(5).
 					Background(toneColor(tk, st)).Shadow(0, 0, 0, 2, tk.BgContainer)
@@ -293,17 +305,11 @@ func (a *App) cardTop(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
 			}
 		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			display.Tag(c, string(t.Kind), display.TagProps{
-				Variant: display.TagBorderless,
-				Color:   kindTagColor(t.Kind),
-				Size:    theme.Small,
-			})
-			display.Tag(c, string(t.Mode), display.TagProps{
-				Variant: display.TagFilled,
-				Size:    theme.Small,
-			})
 			st, label := taskStatus(t)
-			statusChip(c, tk, st, label)
+			chip := statusChip(c, tk, st, label)
+			if t.Unavailable != "" {
+				overlay.Tooltip(c, chip, t.Unavailable, overlay.TooltipProps{})
+			}
 		})
 	})
 }
@@ -344,19 +350,16 @@ func (a *App) cardMetrics(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
 }
 
 func (a *App) cardFoot(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
-	foot := ui.Column(c).Padding(10, 16, 12, 16).Gap(8).InsetShadow(0, 1, 0, 0, tk.BorderSecondary)
+	foot := ui.Row(c).Padding(10, 16, 12, 16).Gap(8).AlignItems(ui.Center).Justify(ui.End).
+		InsetShadow(0, 1, 0, 0, tk.BorderSecondary)
 	foot.Children(func() {
-		path := ui.Text(c, t.Path).Font("monospace").FontSize(12).LineHeight(1.35).TextColor(tk.TextTertiary).SingleLine()
-		overlay.Tooltip(c, path, t.Path, overlay.TooltipProps{})
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			a.runButton(c, tk, t, "立即运行", "停止")
-			if b := softButton(c, tk, "日志", toneRun); b.Clicked() {
-				a.openLogs(t.ID)
-			}
-			if b := action.Button(c, "配置", action.ButtonProps{Size: theme.Small, Variant: action.Text}); b.Clicked() {
-				a.openDetail(t.ID)
-			}
-		})
+		a.runButton(c, tk, t, "立即运行", "停止")
+		if b := softButton(c, tk, "日志", toneRun); b.Clicked() {
+			a.openLogs(t.ID)
+		}
+		if b := action.Button(c, "配置", action.ButtonProps{Size: theme.Small, Variant: action.Text}); b.Clicked() {
+			a.openDetail(t.ID)
+		}
 	})
 }
 
@@ -364,8 +367,7 @@ func (a *App) streamlineHeader(c *ui.Context, tk *theme.Tokens) {
 	row := ui.Row(c).Padding(8, 14).Gap(10).AlignItems(ui.Center)
 	row.Children(func() {
 		ui.Box(c).Width(14)
-		columnLabel(c, tk, "任务名称 / 路径", 0)
-		columnLabel(c, tk, "运行模式", streamlineTags)
+		columnLabel(c, tk, "任务名称 / 目录", 0)
 		columnLabel(c, tk, "Cron 调度", streamlineCron)
 		columnLabel(c, tk, "下次触发", streamlineNextWidth)
 		columnLabel(c, tk, "最近偏差", streamlineSkew)
@@ -378,7 +380,6 @@ func (a *App) streamlineHeader(c *ui.Context, tk *theme.Tokens) {
 }
 
 const (
-	streamlineTags      = float32(92)
 	streamlineCron      = float32(108)
 	streamlineNextWidth = float32(94)
 	streamlineSkew      = float32(88)
@@ -420,14 +421,6 @@ func (a *App) streamlineRow(c *ui.Context, tk *theme.Tokens, t service.TaskRow) 
 		name.Children(func() {
 			ui.Text(c, t.Name).FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
 			ui.Text(c, t.Path).Font("monospace").FontSize(11).TextColor(tk.TextTertiary).SingleLine()
-		})
-		ui.Box(c).Width(streamlineTags).Shrink(0).Children(func() {
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-				display.Tag(c, string(t.Kind), display.TagProps{
-					Variant: display.TagBorderless, Color: kindTagColor(t.Kind), Size: theme.Small,
-				})
-				ui.Text(c, string(t.Mode)).FontSize(11).TextColor(tk.TextSecondary).SingleLine()
-			})
 		})
 		cellText(c, tk, t.Cron, tk.TextSecondary, streamlineCron, t.Cron)
 		cellText(c, tk, streamlineNext(t), tk.TextDescription, streamlineNextWidth, "")
@@ -528,7 +521,7 @@ func (a *App) statusCounts() [5]int {
 		if t.Running {
 			counts[2]++
 		}
-		if t.Status == service.StatusFailed || t.Status == service.StatusServeAbnormal {
+		if t.Status == service.StatusFailed {
 			counts[3]++
 		}
 		if !t.Enabled {
@@ -542,9 +535,6 @@ func (a *App) filterTasks() []service.TaskRow {
 	query := strings.ToLower(strings.TrimSpace(a.search))
 	rows := make([]service.TaskRow, 0, len(a.tasks.Tasks))
 	for _, t := range a.tasks.Tasks {
-		if a.kind != "all" && string(t.Kind) != a.kind {
-			continue
-		}
 		switch a.status {
 		case 1:
 			if !t.Enabled {
@@ -555,7 +545,7 @@ func (a *App) filterTasks() []service.TaskRow {
 				continue
 			}
 		case 3:
-			if t.Status != service.StatusFailed && t.Status != service.StatusServeAbnormal {
+			if t.Status != service.StatusFailed {
 				continue
 			}
 		case 4:
@@ -563,9 +553,7 @@ func (a *App) filterTasks() []service.TaskRow {
 				continue
 			}
 		}
-		if query != "" &&
-			!strings.Contains(strings.ToLower(t.Name), query) &&
-			!strings.Contains(strings.ToLower(t.Path), query) {
+		if query != "" && !strings.Contains(strings.ToLower(t.Name), query) {
 			continue
 		}
 		rows = append(rows, t)

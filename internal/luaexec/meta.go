@@ -9,9 +9,11 @@ import (
 	"unicode"
 )
 
-// Meta 是 .lua 任务写在文件头注释里的元数据，字段与 docs/protocol.md 的 describe 输出对应。
+// Meta 是 .lua 任务写在文件头注释里的元数据，字段与 task.json 对应。
 //
 // 头部注释指文件开头的连续注释行（中间允许空行），遇到第一行非注释内容即结束。
+// 它只在任务目录里还没有 task.json 时作为导入来源：扫描会读它生成 task.json
+// 并立即写回，之后改 task.json 才是改任务。
 // 每条指令形如「-- @name 每日签到」：
 //
 //	@name   <显示名>                     必填
@@ -40,7 +42,7 @@ type MetaParam struct {
 	Options  []string
 }
 
-// 参数类型，取值与 docs/protocol.md 的 params.type 一致。
+// 参数类型，取值与 task.json 的 params.type 一致。
 const (
 	paramText   = "text"
 	paramNumber = "number"

@@ -8,6 +8,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/service"
 )
 
@@ -64,10 +65,6 @@ func statusName(s service.Status) string {
 		return "失败"
 	case service.StatusCanceled:
 		return "已取消"
-	case service.StatusSkipped:
-		return "跳过"
-	case service.StatusServeAbnormal:
-		return "serve 异常"
 	}
 	return "未运行"
 }
@@ -79,10 +76,8 @@ func runStatus(s service.Status, text string) (tone, string) {
 		t = toneRun
 	case service.StatusOK:
 		t = toneOK
-	case service.StatusFailed, service.StatusServeAbnormal:
+	case service.StatusFailed:
 		t = toneErr
-	case service.StatusSkipped:
-		t = toneWarn
 	case service.StatusCanceled:
 		t = toneMuted
 	}
@@ -92,14 +87,37 @@ func runStatus(s service.Status, text string) (tone, string) {
 	return t, text
 }
 
+// qrRunTone 返回等扫码阶段的提示等级：待扫码与已扫码用警告色，过期用错误色；
+// 已确认或没有二维码时返回 false，仍按运行状态本身着色。
+func qrRunTone(r service.RunRow) (tone, bool) {
+	if !r.Active || r.QR == nil {
+		return toneMuted, false
+	}
+	switch r.QR.Status {
+	case luaexec.QRPending, luaexec.QRScanned:
+		return toneWarn, true
+	case luaexec.QRExpired:
+		return toneErr, true
+	}
+	return toneMuted, false
+}
+
+// runRowStatus 是运行行的状态色调与文案：等扫码的运行仍是活动运行，文案来自服务端，
+// 只有提示等级按二维码阶段抬高。
+func runRowStatus(r service.RunRow) (tone, string) {
+	t, label := runStatus(r.Status, r.StatusText)
+	if qt, ok := qrRunTone(r); ok {
+		return qt, label
+	}
+	return t, label
+}
+
 func taskStatus(t service.TaskRow) (tone, string) {
 	switch {
 	case t.Running:
 		return toneRun, "运行中"
-	case t.Status == service.StatusServeAbnormal, t.Status == service.StatusFailed:
+	case t.Status == service.StatusFailed:
 		return toneErr, t.StatusText
-	case t.Status == service.StatusSkipped:
-		return toneWarn, t.StatusText
 	case t.Status == service.StatusCanceled:
 		return toneMuted, t.StatusText
 	case !t.Enabled:
@@ -108,6 +126,13 @@ func taskStatus(t service.TaskRow) (tone, string) {
 		return toneOK, t.StatusText
 	}
 	return toneMuted, t.StatusText
+}
+
+func toggleLabel(enabled bool) string {
+	if enabled {
+		return "停用任务"
+	}
+	return "启用任务"
 }
 
 func statusDot(c *ui.Context, tk *theme.Tokens, t tone) ui.Element {

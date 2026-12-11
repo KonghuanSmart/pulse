@@ -91,14 +91,29 @@ func (a *App) navItem(c *ui.Context, tk *theme.Tokens, id pageID, label string) 
 	row.Children(func() {
 		ui.Icon(c, navIcon(id)).FontSize(18).Shrink(0).TextColor(glyph)
 		ui.Text(c, label).FontSize(14).FontWeight(500).TextColor(text).SingleLine()
-		if id == pageTasks && a.tasks.RunningCount > 0 {
-			ui.Box(c).Grow(1)
-			display.Tag(c, strconv.Itoa(a.tasks.RunningCount), display.TagProps{
-				Variant: display.TagSolid,
-				Color:   display.TagInfo,
-				Size:    theme.Small,
-				Round:   true,
-			})
+		if id == pageTasks {
+			badgeCount := a.tasks.RunningCount
+			if a.qr.firstWaiting() != nil {
+				ui.Box(c).Grow(1)
+				tagColor := display.TagWarning
+				if a.qr.expireAny() {
+					tagColor = display.TagError
+				}
+				display.Tag(c, "待扫码", display.TagProps{
+					Variant: display.TagSolid,
+					Color:   tagColor,
+					Size:    theme.Small,
+					Round:   true,
+				})
+			} else if badgeCount > 0 {
+				ui.Box(c).Grow(1)
+				display.Tag(c, strconv.Itoa(badgeCount), display.TagProps{
+					Variant: display.TagSolid,
+					Color:   display.TagInfo,
+					Size:    theme.Small,
+					Round:   true,
+				})
+			}
 		}
 	})
 	if row.Clicked() {
@@ -141,6 +156,7 @@ func (a *App) mainArea(c *ui.Context, tk *theme.Tokens) {
 			})
 			alert.Margin(12, 28, 0, 28)
 		}
+		a.qrGlobalBanner(c, tk)
 		switch a.page {
 		case pageTasks:
 			a.pageTasks(c, tk)
@@ -172,4 +188,9 @@ func iconButton(c *ui.Context, label string, svg *ui.SVG, props action.ButtonPro
 		ui.Text(c, label).SingleLine()
 	})
 	return b
+}
+
+func growField(c *ui.Context, build func()) {
+	box := ui.Box(c).Grow(1).Basis(0).AlignItems(ui.Stretch)
+	box.Children(build)
 }

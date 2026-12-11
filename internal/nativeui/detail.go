@@ -7,17 +7,16 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
+	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"pulse/internal/service"
-	"pulse/internal/task"
 )
 
 type detailEdit struct {
 	name   string
 	cron   string
-	mode   string
 	values map[string]string
 }
 
@@ -41,7 +40,7 @@ func (s *detailState) adopt(detail service.TaskDetail) {
 	for _, p := range t.Params {
 		values[p.Key] = p.Value
 	}
-	s.base = service.TaskEdit{ID: t.ID, Name: t.Name, Cron: t.Cron, Mode: t.Mode, Values: values}
+	s.base = service.TaskEdit{ID: t.ID, Name: t.Name, Cron: t.Cron, Values: values}
 	s.reset()
 }
 
@@ -50,12 +49,12 @@ func (s *detailState) reset() {
 	for k, v := range s.base.Values {
 		values[k] = v
 	}
-	s.edit = detailEdit{name: s.base.Name, cron: s.base.Cron, mode: string(s.base.Mode), values: values}
+	s.edit = detailEdit{name: s.base.Name, cron: s.base.Cron, values: values}
 	s.err = ""
 }
 
 func (s *detailState) dirty() bool {
-	if s.edit.name != s.base.Name || s.edit.cron != s.base.Cron || s.edit.mode != string(s.base.Mode) {
+	if s.edit.name != s.base.Name || s.edit.cron != s.base.Cron {
 		return true
 	}
 	for k, v := range s.base.Values {
@@ -85,11 +84,20 @@ func (a *App) openDetail(id string) {
 	a.detail.adopt(detail)
 }
 
+const (
+	// detailModalWidth 与 detailBodyHeight 把详情弹窗钉成固定尺寸：切页签时宽高都不变，
+	// 页签内容在自己的固定高度里滚动，标题、状态、页签与页脚始终在位。
+	// 360 能装下运行概况的完整内容与常见数量的参数；弹窗总高约 550，窗口最小高
+	// 640 时也不会被外层的滚动容器接管。
+	detailModalWidth = 760
+	detailBodyHeight = 360
+)
+
 func (a *App) modalDetail(c *ui.Context, tk *theme.Tokens) {
 	d := &a.detail
 	feedback.Modal(c, &d.open, feedback.ModalProps{
 		Title:    d.task.Name,
-		Width:    760,
+		Width:    detailModalWidth,
 		NoFooter: true,
 	}, func() {
 		a.detailBody(c, tk)
@@ -105,30 +113,29 @@ func (a *App) detailBody(c *ui.Context, tk *theme.Tokens) {
 	body := ui.Column(c).Gap(12)
 	body.Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			display.Tag(c, string(d.task.Kind), display.TagProps{
-				Variant: display.TagBorderless,
-				Color:   kindTagColor(d.task.Kind),
-				Size:    theme.Small,
-			})
 			status, label := runStatus(detailStatus(d.task), d.task.StatusText)
 			statusChip(c, tk, status, label)
 		})
 		nav.Tabs(c, &d.tab, nav.TabsProps{
 			Items: []nav.TabItem{
 				{Label: "运行概况"},
-				{Label: "调度与模式"},
+				{Label: "调度"},
 				{Label: "启动参数"},
 			},
 			Variant: nav.TabsSquare,
 		}, func(i int) {
-			switch i {
-			case 1:
-				a.detailSchedule(c, tk)
-			case 2:
-				a.detailParams(c, tk)
-			default:
-				a.detailOverview(c, tk)
-			}
+			layout.ScrollArea(c, layout.ScrollAreaProps{Fade: true}, func() {
+				ui.Column(c).Children(func() {
+					switch i {
+					case 1:
+						a.detailSchedule(c, tk)
+					case 2:
+						a.detailParams(c, tk)
+					default:
+						a.detailOverview(c, tk)
+					}
+				})
+			}).Height(detailBodyHeight).AlignSelf(ui.Stretch)
 		})
 		a.detailFooter(c, tk)
 	})
@@ -145,6 +152,7 @@ func (a *App) detailOverview(c *ui.Context, tk *theme.Tokens) {
 	d := &a.detail
 	t := d.task
 	ui.Column(c).Gap(12).Children(func() {
+		a.qrDetailSection(c, tk)
 		bar := ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.SpaceBetween)
 		bar.Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -163,28 +171,14 @@ func (a *App) detailOverview(c *ui.Context, tk *theme.Tokens) {
 				}
 			})
 		})
-		if t.Status == service.StatusServeAbnormal {
-			row := ui.Row(c).Gap(12).AlignItems(ui.Center).Justify(ui.SpaceBetween)
-			row.Children(func() {
-				feedback.Alert(c, "serve 进程连续失败，已暂停并等待手动恢复", feedback.AlertProps{Type: feedback.Error})
-				if b := action.Button(c, "恢复 serve", action.ButtonProps{Size: theme.Small}); b.Clicked() {
-					a.background("恢复 serve 失败", func() error { return a.pulse.ResumeServe(t.ID) })
-				}
-			})
+		if t.Unavailable != "" {
+			feedback.Alert(c, t.Unavailable, feedback.AlertProps{Type: feedback.Error})
 		}
 		ui.Column(c).Gap(8).Children(func() {
 			obsRow(c, tk,
-				obsField{label: "任务类型", value: string(t.Kind), mono: true},
-				obsField{label: "元数据来源", value: metadataSource(t.Kind)},
-			)
-			obsRow(c, tk,
-				obsField{label: "运行模式", value: string(t.Mode), mono: true},
+				obsField{label: "任务 ID", value: t.ID, mono: true},
 				obsField{label: "最近执行耗时", value: t.Duration, mono: true},
 			)
-			if t.ServeState != "" {
-				obsRow(c, tk, obsField{label: "serve 状态", value: t.ServeState, mono: true})
-			}
-			obsRow(c, tk, obsField{label: "任务文件路径", value: t.Path, mono: true})
 		})
 		ui.Column(c).Gap(6).Children(func() {
 			ui.Text(c, "近期执行历史").FontSize(13).FontWeight(600).TextColor(tk.Text).SingleLine()
@@ -199,20 +193,13 @@ func (a *App) detailOverview(c *ui.Context, tk *theme.Tokens) {
 	})
 }
 
-func metadataSource(kind task.Kind) string {
-	if kind == task.KindExe {
-		return "describe 子命令"
-	}
-	return "文件头部注释"
-}
-
 func (a *App) miniRunRow(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
 	row := ui.Row(c).Gap(10).AlignItems(ui.Center).Padding(8, 10).Radius(tk.BorderRadiusSM).
 		Background(tk.FillTertiary)
 	row.Children(func() {
 		ui.Text(c, r.Time).Font("monospace").FontFeatures("tnum").FontSize(12).
 			TextColor(tk.TextSecondary).SingleLine()
-		status, label := runStatus(r.Status, r.StatusText)
+		status, label := runRowStatus(r)
 		statusChip(c, tk, status, label)
 		ui.Text(c, r.Duration).Font("monospace").FontFeatures("tnum").FontSize(12).
 			TextColor(tk.TextTertiary).SingleLine()
@@ -260,7 +247,7 @@ func obsCell(c *ui.Context, tk *theme.Tokens, f obsField) {
 func (a *App) detailSchedule(c *ui.Context, tk *theme.Tokens) {
 	d := &a.detail
 	ui.Column(c).Gap(14).Children(func() {
-		detailField(c, tk, "任务显示名", "", func() {
+		detailField(c, tk, "任务显示名", "只改显示名，任务目录（等于任务 id）不动", func() {
 			field.Input(c, &d.edit.name, field.InputProps{Size: theme.Middle})
 		})
 		detailField(c, tk, "Cron 表达式 (秒 分 时 日 月 周)",
@@ -268,20 +255,6 @@ func (a *App) detailSchedule(c *ui.Context, tk *theme.Tokens) {
 				in := field.Input(c, &d.edit.cron, field.InputProps{Size: theme.Middle})
 				in.Font("monospace")
 			})
-		if d.task.ModeCap == task.ModeBoth {
-			detailField(c, tk, "运行模式", "", func() {
-				index := 1
-				if d.edit.mode == string(task.ModeServe) {
-					index = 0
-				}
-				action.Segmented(c, &index, []string{"常驻 serve 模式", "按次 exec 模式"}, action.SegmentedProps{})
-				if index == 0 {
-					d.edit.mode = string(task.ModeServe)
-				} else {
-					d.edit.mode = string(task.ModeExec)
-				}
-			})
-		}
 	})
 }
 
@@ -392,7 +365,6 @@ func (a *App) saveDetail() {
 		ID:     d.id,
 		Name:   name,
 		Cron:   d.edit.cron,
-		Mode:   task.Mode(d.edit.mode),
 		Values: copyValues(d.edit.values),
 	}
 	id := d.id
@@ -409,6 +381,7 @@ func (a *App) saveDetail() {
 		a.detail.adopt(detail)
 	}
 	a.refreshTasks()
+	a.toastSuccess("已保存", "")
 }
 
 func (a *App) jumpToLogs(taskID, runID string) {
