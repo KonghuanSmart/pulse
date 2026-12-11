@@ -5,3 +5,4 @@
 /.local/
 mygo_windows_*.syso
 .agents/
+/AGENTS.md
