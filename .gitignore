@@ -4,3 +4,4 @@
 /.mygo/
 /.local/
 mygo_windows_*.syso
+.agents/
