@@ -221,7 +221,7 @@ func (p *Page) logRow(c *ui.Context, tk *theme.Tokens, line logLine) ui.Element 
 			ui.Text(c, number(line.no)).Font("monospace").FontSize(12.5).
 				TextColor(tk.TextQuaternary).SingleLine()
 		})
-		ts := ui.Box(c).Width(90).Shrink(0)
+		ts := ui.Box(c).Width(140).Shrink(0)
 		ts.Children(func() {
 			ui.Text(c, line.ts).Font("monospace").FontSize(12.5).
 				TextColor(tk.TextTertiary).SingleLine()

@@ -184,12 +184,12 @@ func runDuration(rec runner.RunRecord) float64 {
 	return float64(rec.FinishedMs - rec.FiredMs)
 }
 
-// formatStamp 按本地时区格式化时刻的时分秒与毫秒。
+// formatStamp 按本地时区格式化时刻的月日、时分秒与毫秒。
 func formatStamp(t time.Time) string {
 	if t.IsZero() {
 		return "—"
 	}
-	return t.Local().Format("15:04:05.000")
+	return t.Local().Format("01-02 15:04:05.000")
 }
 
 func formatStampMs(ms int64) string {

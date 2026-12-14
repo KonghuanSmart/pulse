@@ -814,21 +814,30 @@ func (a *App) cardCadence(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
 	})
 }
 
+const cardMetricValueHeight = float32(20)
+
 func (a *App) cardMetrics(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
 	row := ui.Row(c).Padding(10, 16, 12, 16).Gap(16).AlignItems(ui.Start)
 	row.Children(func() {
 		first := ui.Column(c).Grow(1).Basis(0).Gap(4)
 		first.Children(func() {
 			ui.Text(c, "最近对齐偏差").FontSize(12).LineHeight(1.35).TextColor(tk.TextTertiary).SingleLine()
-			precisionTag(c, t.SkewMs)
+			metricValue(c, func() { precisionTag(c, t.SkewMs) })
 		})
 		second := ui.Column(c).Gap(4).Shrink(0).AlignItems(ui.End)
 		second.Children(func() {
 			ui.Text(c, "最近执行耗时").FontSize(12).LineHeight(1.35).TextColor(tk.TextTertiary).SingleLine()
-			ui.Text(c, t.Duration).Font("monospace").FontFeatures("tnum").FontSize(14).
-				FontWeight(600).TextColor(tk.Text).SingleLine()
+			metricValue(c, func() {
+				ui.Text(c, t.Duration).Font("monospace").FontFeatures("tnum").FontSize(14).
+					FontWeight(600).TextColor(tk.Text).SingleLine()
+			})
 		})
 	})
+}
+
+func metricValue(c *ui.Context, build func()) {
+	slot := ui.Row(c).MinHeight(cardMetricValueHeight).AlignItems(ui.Center)
+	slot.Children(build)
 }
 
 func (a *App) cardFoot(c *ui.Context, tk *theme.Tokens, t service.TaskRow) {
