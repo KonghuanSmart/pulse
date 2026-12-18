@@ -1,5 +1,7 @@
 package nativeui
 
+import "pulse/locales"
+
 func (a *App) setEnabled(id string, enabled bool) {
 	for i := range a.tasks.Tasks {
 		if a.tasks.Tasks[i].ID == id {
@@ -13,6 +15,10 @@ func (a *App) setEnabled(id string, enabled bool) {
 
 func (a *App) runTask(id string) {
 	a.background("运行任务失败", func() error { return a.pulse.RunNow(id) })
+}
+
+func (a *App) setupTask(id string) {
+	a.background(locales.TaskSetupFailed(), func() error { return a.pulse.SetupTask(id) })
 }
 
 func (a *App) stopTask(id string) {

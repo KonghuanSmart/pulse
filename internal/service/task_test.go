@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -211,5 +212,172 @@ func TestSetEnabledWritesTaskFile(t *testing.T) {
 	enabled, _ := core.Task(tk.ID)
 	if !enabled.Enabled {
 		t.Fatalf("启用后任务应是启用状态")
+	}
+}
+
+func TestSaveTaskWritesEnabledWithOtherFields(t *testing.T) {
+	core, _, scanDir := newTestCore(t)
+	addTask(t, scanDir, "签到")
+	if err := core.Reload(); err != nil {
+		t.Fatalf("重扫失败: %v", err)
+	}
+	tk := onlyTask(t, core)
+	if _, ok := core.NextFire(tk.ID); !ok {
+		t.Fatalf("启用任务应有下一次触发时刻")
+	}
+
+	disabled := false
+	if err := core.SaveTask(TaskEdit{ID: tk.ID, Name: "每日签到", Cron: "0 2 3 * * *", Enabled: &disabled}); err != nil {
+		t.Fatalf("保存任务失败: %v", err)
+	}
+	saved, ok := core.Task(tk.ID)
+	if !ok {
+		t.Fatalf("保存后任务不该消失")
+	}
+	if saved.Spec.Name != "每日签到" || saved.Spec.Cron != "0 2 3 * * *" || saved.Enabled {
+		t.Fatalf("任务状态不对: %+v", saved)
+	}
+	if _, ok := core.NextFire(tk.ID); ok {
+		t.Fatalf("停用任务不该出现在调度表里")
+	}
+	file, err := task.ReadTaskFile(filepath.Join(saved.Dir, task.SpecFileName))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if file.Enabled == nil || *file.Enabled || file.EnabledValue() {
+		t.Fatalf("task.json 应写入 enabled=false，实际 %+v", file)
+	}
+	if file.Spec.Name != "每日签到" || file.Spec.Cron != "0 2 3 * * *" {
+		t.Fatalf("task.json 应同时写入名称与调度: %+v", file)
+	}
+
+	enabled := true
+	if err := core.SaveTask(TaskEdit{ID: tk.ID, Enabled: &enabled}); err != nil {
+		t.Fatalf("启用任务失败: %v", err)
+	}
+	saved, _ = core.Task(tk.ID)
+	if !saved.Enabled {
+		t.Fatalf("保存后任务应重新启用")
+	}
+	if _, ok := core.NextFire(tk.ID); !ok {
+		t.Fatalf("重新启用后任务应回到调度表")
+	}
+	file, err = task.ReadTaskFile(filepath.Join(saved.Dir, task.SpecFileName))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if file.Enabled == nil || !*file.Enabled || !file.EnabledValue() {
+		t.Fatalf("task.json 应写入 enabled=true，实际 %+v", file)
+	}
+}
+
+func TestSaveTaskNilEnabledKeepsCurrentEnabled(t *testing.T) {
+	core, _, scanDir := newTestCore(t)
+	addTask(t, scanDir, "签到")
+	if err := core.Reload(); err != nil {
+		t.Fatalf("重扫失败: %v", err)
+	}
+	tk := onlyTask(t, core)
+	if err := core.SetEnabled(tk.ID, false); err != nil {
+		t.Fatalf("停用任务失败: %v", err)
+	}
+
+	if err := core.SaveTask(TaskEdit{ID: tk.ID, Name: "改名"}); err != nil {
+		t.Fatalf("不带启停保存任务失败: %v", err)
+	}
+	saved, _ := core.Task(tk.ID)
+	if saved.Enabled || saved.Spec.Name != "改名" {
+		t.Fatalf("未传启用状态时应保留原启停，实际 %+v", saved)
+	}
+	file, err := task.ReadTaskFile(filepath.Join(saved.Dir, task.SpecFileName))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if file.Enabled == nil || *file.Enabled {
+		t.Fatalf("task.json 的 enabled 应保持 false，实际 %+v", file)
+	}
+}
+
+func TestSaveTaskRejectsEnabledChangeOnUnavailableTask(t *testing.T) {
+	core, _, scanDir := newTestCore(t)
+	addTask(t, scanDir, "签到")
+	if err := core.Reload(); err != nil {
+		t.Fatalf("重扫失败: %v", err)
+	}
+	tk := onlyTask(t, core)
+	if err := os.Remove(tk.Path); err != nil {
+		t.Fatalf("删除入口脚本失败: %v", err)
+	}
+	if err := core.Reload(); err != nil {
+		t.Fatalf("重扫失败: %v", err)
+	}
+	broken, ok := core.Task(tk.ID)
+	if !ok || broken.Unavailable == "" {
+		t.Fatalf("缺少脚本的任务应标为不可用: %+v", broken)
+	}
+	before, err := task.ReadTaskFile(filepath.Join(broken.Dir, task.SpecFileName))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+
+	disabled := false
+	err = core.SaveTask(TaskEdit{ID: tk.ID, Enabled: &disabled})
+	want := fmt.Sprintf("任务 %s 当前不可用，不能改启停: %s", tk.ID, broken.Unavailable)
+	if err == nil || err.Error() != want {
+		t.Fatalf("不可用任务改启停应报 %q，实际 %v", want, err)
+	}
+	after, err := task.ReadTaskFile(filepath.Join(broken.Dir, task.SpecFileName))
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if after.EnabledValue() != before.EnabledValue() {
+		t.Fatalf("被拒绝的保存不应改写 task.json: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestSaveTaskOnUnavailableTaskKeepsEnabledAndValues(t *testing.T) {
+	core, _, scanDir := newTestCore(t)
+	addTask(t, scanDir, "签到")
+	if err := core.Reload(); err != nil {
+		t.Fatalf("重扫失败: %v", err)
+	}
+	tk := onlyTask(t, core)
+	path := filepath.Join(tk.Dir, task.SpecFileName)
+	file, err := task.ReadTaskFile(path)
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	disabled := false
+	file.Enabled = &disabled
+	file.Values = map[string]string{"keep": "me"}
+	if err := task.WriteTaskFile(path, file); err != nil {
+		t.Fatalf("写入 task.json 失败: %v", err)
+	}
+	if err := os.Remove(tk.Path); err != nil {
+		t.Fatalf("删除入口脚本失败: %v", err)
+	}
+	if err := core.Reload(); err != nil {
+		t.Fatalf("重扫失败: %v", err)
+	}
+	broken, ok := core.Task(tk.ID)
+	if !ok || broken.Unavailable == "" {
+		t.Fatalf("缺少脚本的任务应标为不可用: %+v", broken)
+	}
+
+	if err := core.SaveTask(TaskEdit{ID: tk.ID, Name: "改名"}); err != nil {
+		t.Fatalf("不可用任务不带启停保存名称应成功: %v", err)
+	}
+	after, err := task.ReadTaskFile(path)
+	if err != nil {
+		t.Fatalf("读取 task.json 失败: %v", err)
+	}
+	if after.Spec.Name != "改名" {
+		t.Fatalf("名称应已写入 task.json: %+v", after)
+	}
+	if after.Enabled == nil || *after.Enabled {
+		t.Fatalf("未传启停时 task.json 的 enabled 应保持 false: %+v", after)
+	}
+	if len(after.Values) != 1 || after.Values["keep"] != "me" {
+		t.Fatalf("未传参数时 task.json 的 values 应保持不变: %+v", after)
 	}
 }

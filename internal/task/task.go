@@ -128,7 +128,9 @@ type Task struct {
 	Script string
 	// Path 是入口脚本的绝对路径，位于脚本库而不是任务目录。
 	Path string
-	Spec Spec
+	// HasSetup 表示入口脚本头部声明了 -- @setup，任务支持配置阶段。
+	HasSetup bool
+	Spec     Spec
 	// Enabled 是任务是否参与调度。
 	Enabled bool
 	// Values 是用户在界面上填写的参数值，缺失时用 Spec 里的 default。

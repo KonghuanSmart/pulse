@@ -37,11 +37,18 @@ const (
 	runDrainPoll = 20 * time.Millisecond
 )
 
-// taskEntryTemplate 是新建任务时写入脚本库的入口脚本模板：能直接运行，并说明调度与
-// 参数都配置在任务目录的 task.json 里。
-const taskEntryTemplate = `-- pulse 任务入口脚本：业务逻辑直接写在这里。
--- 调度（cron）、超时与运行参数配置在任务目录的 task.json 里，改本文件的头部注释不再生效。
-pulse.log("pulse 任务已就绪")
+// taskEntryTemplate 是新建任务时写入脚本库的入口脚本模板：声明 @setup 并使用
+// 双钩子结构，配置阶段与运行阶段分开写，新建后会马上进入配置阶段。
+const taskEntryTemplate = `-- @setup
+-- pulse 任务入口脚本：配置阶段与运行阶段分开写在两个回调里。
+-- 调度（cron）、超时与运行参数配置在任务目录的 task.json 里；头部 -- @setup 声明本脚本支持配置阶段。
+pulse.setup(function()
+  pulse.log("配置阶段完成")
+end)
+
+pulse.run(function()
+  pulse.log("pulse 任务已就绪")
+end)
 `
 
 type Options struct {
@@ -61,12 +68,15 @@ type ActiveRun struct {
 	Scheduled int64
 	Started   time.Time
 	Manual    bool
+	// Phase 只在配置阶段运行时为 "setup"，普通运行留空。
+	Phase string
 
 	mu      sync.Mutex
 	lines   []runner.LogLine
 	bytes   int
 	dropped int
 	qr      *runQR
+	input   *runInput
 }
 
 // runQR 是运行中的二维码状态：脚本每次 emit 都在这上面更新，close 时整个清空。
@@ -232,7 +242,7 @@ func (c *Core) Start(ctx context.Context) {
 
 // Fire 执行一次调度触发的运行，并把实时输出推给前端。
 func (c *Core) Fire(ctx context.Context, req runner.FireRequest) {
-	run, err := c.beginRun(req.Meta.TaskID, req.Meta.RunID, req.Meta.ScheduledMs, req.Meta.Manual, nil)
+	run, err := c.beginRun(req.Meta.TaskID, req.Meta.RunID, req.Meta.ScheduledMs, req.Meta.Manual, req.Meta.Phase, nil)
 	if err != nil {
 		log.Printf("%v，丢弃本次运行", err)
 		return
@@ -243,6 +253,7 @@ func (c *Core) Fire(ctx context.Context, req runner.FireRequest) {
 // execute 把已登记的运行跑到底，结束后从活动运行里摘掉。
 func (c *Core) execute(ctx context.Context, run *ActiveRun, req runner.FireRequest) {
 	req.OnLine = run.onLine
+	req.OnInput = run.onInput
 	c.dispatch.Fire(ctx, req)
 	c.endRun(run.RunID)
 }
@@ -251,7 +262,7 @@ func (c *Core) execute(ctx context.Context, run *ActiveRun, req runner.FireReque
 // cancel 非空时同时登记取消函数，让 Stop 在运行开始前后都能叫停它。
 // 调度器可能持着过期的触发快照，这里按任务表兜底拦一次，
 // 避免已删除或已停用的任务重建 logs/<task-id>/ 并写回一条孤儿运行记录。
-func (c *Core) beginRun(taskID, runID string, scheduled int64, manual bool, cancel context.CancelFunc) (*ActiveRun, error) {
+func (c *Core) beginRun(taskID, runID string, scheduled int64, manual bool, phase string, cancel context.CancelFunc) (*ActiveRun, error) {
 	c.mu.Lock()
 	if err := c.runnableLocked(taskID, manual); err != nil {
 		c.mu.Unlock()
@@ -263,6 +274,7 @@ func (c *Core) beginRun(taskID, runID string, scheduled int64, manual bool, canc
 		Scheduled: scheduled,
 		Started:   c.clk.Now(),
 		Manual:    manual,
+		Phase:     recordPhase(phase),
 	}
 	c.active[runID] = run
 	if cancel != nil {
@@ -326,6 +338,20 @@ func (c *Core) RunNow(id string) error {
 	if !ok {
 		return fmt.Errorf("任务 %s 不存在", id)
 	}
+	return c.startManualRun(tk, luaexec.PhaseRun)
+}
+
+// SetupTask 手动触发一次配置阶段运行：校验同 RunNow，不要求任务启用。
+func (c *Core) SetupTask(id string) error {
+	tk, ok := c.Task(id)
+	if !ok {
+		return fmt.Errorf("任务 %s 不存在", id)
+	}
+	return c.startManualRun(tk, luaexec.PhaseSetup)
+}
+
+// startManualRun 登记并异步启动一次手动触发的运行；phase 为空按普通运行处理。
+func (c *Core) startManualRun(tk task.Task, phase string) error {
 	params, err := tk.RunParams()
 	if err != nil {
 		return err
@@ -339,9 +365,10 @@ func (c *Core) RunNow(id string) error {
 		OffsetMs:    millis(c.clk.Offset()),
 		RTTMs:       millis(c.clk.RTT()),
 		Manual:      true,
+		Phase:       phase,
 	}
 	runCtx, cancel := context.WithCancel(c.context())
-	run, err := c.beginRun(tk.ID, meta.RunID, meta.ScheduledMs, meta.Manual, cancel)
+	run, err := c.beginRun(tk.ID, meta.RunID, meta.ScheduledMs, meta.Manual, phase, cancel)
 	if err != nil {
 		cancel()
 		return err
@@ -353,11 +380,60 @@ func (c *Core) RunNow(id string) error {
 	return nil
 }
 
+// recordPhase 把运行阶段归一成运行记录里的取值：配置阶段写 "setup"，普通运行留空。
+func recordPhase(phase string) string {
+	if phase == luaexec.PhaseSetup {
+		return luaexec.PhaseSetup
+	}
+	return ""
+}
+
+// autoSetup 在新建或克隆任务后自动启动一次配置阶段运行；脚本未声明 @setup 时什么都不做。
+func (c *Core) autoSetup(tk task.Task) {
+	if !tk.HasSetup {
+		return
+	}
+	if err := c.startManualRun(tk, luaexec.PhaseSetup); err != nil {
+		log.Printf("任务 %s 启动配置阶段失败: %v", tk.ID, err)
+	}
+}
+
 // Stop 停止任务正在进行的运行。
 func (c *Core) Stop(id string) {
 	c.cancelRuns(id)
 	c.sched.Cancel(id)
 	c.emitTasks(ReasonRun)
+}
+
+// SubmitInput 提交一次运行中的表单输入：请求 id 必须对应当前待提交表单，
+// 提交值按表单 spec 校验；过期或不匹配的提交被拒绝。
+func (c *Core) SubmitInput(taskID, runID, requestID string, values map[string]string) error {
+	c.mu.Lock()
+	run, ok := c.active[runID]
+	c.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("运行已结束，表单已失效")
+	}
+	if run.TaskID != taskID {
+		return fmt.Errorf("运行与任务不匹配，表单已失效")
+	}
+	return run.submitInput(requestID, values)
+}
+
+// ClickInputButton 点击运行中表单字段的按钮：把当前表单原始值交给等待输入的脚本
+// 执行该字段的 on_click 回调，回调成功后按按钮配置进入冷却；运行、任务或请求
+// 不匹配以及按钮执行中、冷却中时拒绝。
+func (c *Core) ClickInputButton(taskID, runID, requestID, fieldKey string, values map[string]string) (InputButtonResult, error) {
+	c.mu.Lock()
+	run, ok := c.active[runID]
+	c.mu.Unlock()
+	if !ok {
+		return InputButtonResult{}, fmt.Errorf("运行已结束，表单已失效")
+	}
+	if run.TaskID != taskID {
+		return InputButtonResult{}, fmt.Errorf("运行与任务不匹配，表单已失效")
+	}
+	return run.clickInput(requestID, fieldKey, values)
 }
 
 // cancelRuns 取消任务正在进行的运行，不改动界面状态。
@@ -689,6 +765,9 @@ func (c *Core) SaveTask(edit TaskEdit) error {
 	if !ok {
 		return fmt.Errorf("任务 %s 不存在", edit.ID)
 	}
+	if edit.Enabled != nil && tk.Unavailable != "" {
+		return fmt.Errorf("任务 %s 当前不可用，不能改启停: %s", edit.ID, tk.Unavailable)
+	}
 	name := strings.TrimSpace(edit.Name)
 	cron := strings.TrimSpace(edit.Cron)
 	if cron != "" {
@@ -711,6 +790,10 @@ func (c *Core) SaveTask(edit TaskEdit) error {
 		}
 		if edit.Values != nil {
 			file.Values = edit.Values
+		}
+		if edit.Enabled != nil {
+			enabled := *edit.Enabled
+			file.Enabled = &enabled
 		}
 		return nil
 	}); err != nil {
@@ -758,6 +841,7 @@ func (c *Core) CreateTask(name, cron string) (task.Task, error) {
 	if !ok {
 		return task.Task{}, fmt.Errorf("新建任务 %s 后重新扫描没有找到它", name)
 	}
+	c.autoSetup(tk)
 	return tk, nil
 }
 
@@ -830,6 +914,7 @@ func (c *Core) CloneTask(sourceID, name string, values map[string]string) (task.
 	if !ok {
 		return task.Task{}, fmt.Errorf("克隆任务 %s 后重新扫描没有找到它", spec.Name)
 	}
+	c.autoSetup(tk)
 	return tk, nil
 }
 

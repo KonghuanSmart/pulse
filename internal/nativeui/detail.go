@@ -10,25 +10,29 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/nav"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/service"
+	"pulse/locales"
 )
 
 type detailEdit struct {
-	name   string
-	cron   string
-	values map[string]string
+	name    string
+	cron    string
+	enabled bool
+	values  map[string]string
 }
 
 type detailState struct {
-	open   bool
-	id     string
-	task   service.TaskRow
-	base   service.TaskEdit
-	edit   detailEdit
-	runs   []service.RunRow
-	tab    int
-	err    string
-	reveal map[string]bool
+	open        bool
+	id          string
+	task        service.TaskRow
+	base        service.TaskEdit
+	baseEnabled bool
+	edit        detailEdit
+	runs        []service.RunRow
+	tab         int
+	err         string
+	reveal      map[string]bool
 }
 
 func (s *detailState) adopt(detail service.TaskDetail) {
@@ -40,6 +44,7 @@ func (s *detailState) adopt(detail service.TaskDetail) {
 		values[p.Key] = p.Value
 	}
 	s.base = service.TaskEdit{ID: t.ID, Name: t.Name, Cron: t.Cron, Values: values}
+	s.baseEnabled = t.Enabled
 	s.reset()
 }
 
@@ -48,25 +53,15 @@ func (s *detailState) reset() {
 	for k, v := range s.base.Values {
 		values[k] = v
 	}
-	s.edit = detailEdit{name: s.base.Name, cron: s.base.Cron, values: values}
+	s.edit = detailEdit{name: s.base.Name, cron: s.base.Cron, enabled: s.baseEnabled, values: values}
 	s.err = ""
 }
 
 func (s *detailState) dirty() bool {
-	if s.edit.name != s.base.Name || s.edit.cron != s.base.Cron {
+	if s.edit.name != s.base.Name || s.edit.cron != s.base.Cron || s.edit.enabled != s.baseEnabled {
 		return true
 	}
-	for k, v := range s.base.Values {
-		if s.edit.values[k] != v {
-			return true
-		}
-	}
-	for k, v := range s.edit.values {
-		if s.base.Values[k] != v {
-			return true
-		}
-	}
-	return false
+	return valuesChanged(s.base.Values, s.edit.values)
 }
 
 func (s *detailState) paramValue(key string) string {
@@ -156,18 +151,25 @@ func (a *App) detailOverview(c *ui.Context, tk *theme.Tokens) {
 		bar.Children(func() {
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				a.runButton(c, tk, t, "立即运行一次", "停止运行")
+				if t.HasSetup {
+					b := softButton(c, tk, locales.TaskReconfigure(), toneRun)
+					b.Disabled(t.Running)
+					if b.Clicked() && !t.Running {
+						a.setupTask(t.ID)
+					}
+				}
 				if b := softButton(c, tk, "查看运行日志", toneRun); b.Clicked() {
 					a.jumpToLogs(t.ID, "")
 				}
 			})
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Text(c, "启用调度").FontSize(13).TextColor(tk.TextSecondary).SingleLine()
-				on := t.Enabled
+				on := d.edit.enabled
 				sw := choice.Switch(c, &on, choice.SwitchProps{Size: theme.Small})
-				sw.Label(toggleLabel(t.Enabled))
-				if on != t.Enabled {
-					a.setEnabled(t.ID, on)
+				if on != d.edit.enabled {
+					d.edit.enabled = on
 				}
+				sw.Label(toggleLabel(d.edit.enabled))
 			})
 		})
 		if t.Unavailable != "" {
@@ -200,6 +202,9 @@ func (a *App) miniRunRow(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
 			TextColor(tk.TextSecondary).SingleLine()
 		status, label := runRowStatus(r)
 		statusChip(c, tk, status, label)
+		if r.Phase == luaexec.PhaseSetup {
+			miniTag(c, tk, locales.RunPhaseSetup(), toneRun)
+		}
 		ui.Text(c, r.Duration).Font("monospace").FontFeatures("tnum").FontSize(12).
 			TextColor(tk.TextTertiary).SingleLine()
 		ui.Box(c).Grow(1)
@@ -361,10 +366,16 @@ func (a *App) saveDetail() {
 		name = d.task.Name
 	}
 	edit := service.TaskEdit{
-		ID:     d.id,
-		Name:   name,
-		Cron:   d.edit.cron,
-		Values: copyValues(d.edit.values),
+		ID:   d.id,
+		Name: name,
+		Cron: d.edit.cron,
+	}
+	if d.edit.enabled != d.baseEnabled {
+		enabled := d.edit.enabled
+		edit.Enabled = &enabled
+	}
+	if valuesChanged(d.base.Values, d.edit.values) {
+		edit.Values = copyValues(d.edit.values)
 	}
 	id := d.id
 	if err := a.pulse.SaveTask(edit); err != nil {
@@ -391,6 +402,20 @@ func (a *App) jumpToLogs(taskID, runID string) {
 	a.detail.open = false
 	a.page = pageLogs
 	a.logsPage.Select(taskID, runID)
+}
+
+func valuesChanged(base, edit map[string]string) bool {
+	for k, v := range base {
+		if edit[k] != v {
+			return true
+		}
+	}
+	for k, v := range edit {
+		if base[k] != v {
+			return true
+		}
+	}
+	return false
 }
 
 func copyValues(values map[string]string) map[string]string {

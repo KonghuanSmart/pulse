@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/task"
 )
 
@@ -48,6 +49,8 @@ type RunRecord struct {
 	Code   int    `json:"code"`
 
 	ScheduledMs int64 `json:"scheduled_ms"`
+	// Phase 只在配置阶段运行时写 "setup"，普通运行留空。
+	Phase string `json:"phase,omitempty"`
 	// FiredMs 是面板实际发出触发的时刻，按触发那一刻的 NTP 偏移换算。
 	FiredMs    int64 `json:"fired_ms"`
 	FinishedMs int64 `json:"finished_ms"`
@@ -79,10 +82,12 @@ type Meta struct {
 	RTTMs       float64
 	// Manual 标记这是界面手动触发的一次运行。
 	Manual bool
+	// Phase 是运行阶段：空或 "run" 为普通运行，"setup" 为配置阶段。
+	Phase string
 }
 
 func (m Meta) record(status string) RunRecord {
-	return RunRecord{
+	rec := RunRecord{
 		RunID:       m.RunID,
 		TaskID:      m.TaskID,
 		Mode:        ModeLua,
@@ -94,6 +99,10 @@ func (m Meta) record(status string) RunRecord {
 		OffsetMs:    m.OffsetMs,
 		RTTMs:       m.RTTMs,
 	}
+	if m.Phase == luaexec.PhaseSetup {
+		rec.Phase = luaexec.PhaseSetup
+	}
+	return rec
 }
 
 // historyRetryInterval 是运行历史读取失败后的重试间隔：

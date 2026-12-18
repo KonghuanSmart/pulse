@@ -34,3 +34,143 @@ type Messages struct{ locale string }
 // "zh-Hant", or of the catalog's language that suits it best, "" for the
 // source language.
 func In(locale string) Messages { return Messages{locale} }
+
+// InputWaiting says "等待输入"
+// in the language the app shows.
+func InputWaiting() string { return In(i18n.Locale()).InputWaiting() }
+
+// InputWaiting says "等待输入"
+// in the language of msgs.
+func (msgs Messages) InputWaiting() string {
+	return Catalog.Format(msgs.locale, "inputWaiting", nil)
+}
+
+// InputWaitingBadge says "待输入"
+// in the language the app shows.
+func InputWaitingBadge() string { return In(i18n.Locale()).InputWaitingBadge() }
+
+// InputWaitingBadge says "待输入"
+// in the language of msgs.
+func (msgs Messages) InputWaitingBadge() string {
+	return Catalog.Format(msgs.locale, "inputWaitingBadge", nil)
+}
+
+// InputWaitingHint says "请填写表单以继续运行"
+// in the language the app shows.
+func InputWaitingHint() string { return In(i18n.Locale()).InputWaitingHint() }
+
+// InputWaitingHint says "请填写表单以继续运行"
+// in the language of msgs.
+func (msgs Messages) InputWaitingHint() string {
+	return Catalog.Format(msgs.locale, "inputWaitingHint", nil)
+}
+
+// InputFillForm says "填写表单"
+// in the language the app shows.
+func InputFillForm() string { return In(i18n.Locale()).InputFillForm() }
+
+// InputFillForm says "填写表单"
+// in the language of msgs.
+func (msgs Messages) InputFillForm() string {
+	return Catalog.Format(msgs.locale, "inputFillForm", nil)
+}
+
+// InputSubmit says "提交"
+// in the language the app shows.
+func InputSubmit() string { return In(i18n.Locale()).InputSubmit() }
+
+// InputSubmit says "提交"
+// in the language of msgs.
+func (msgs Messages) InputSubmit() string {
+	return Catalog.Format(msgs.locale, "inputSubmit", nil)
+}
+
+// InputButtonSending says "发送中…"
+// in the language the app shows.
+func InputButtonSending() string { return In(i18n.Locale()).InputButtonSending() }
+
+// InputButtonSending says "发送中…"
+// in the language of msgs.
+func (msgs Messages) InputButtonSending() string {
+	return Catalog.Format(msgs.locale, "inputButtonSending", nil)
+}
+
+// InputLocateTask says "定位任务"
+// in the language the app shows.
+func InputLocateTask() string { return In(i18n.Locale()).InputLocateTask() }
+
+// InputLocateTask says "定位任务"
+// in the language of msgs.
+func (msgs Messages) InputLocateTask() string {
+	return Catalog.Format(msgs.locale, "inputLocateTask", nil)
+}
+
+// InputStopRun says "终止运行"
+// in the language the app shows.
+func InputStopRun() string { return In(i18n.Locale()).InputStopRun() }
+
+// InputStopRun says "终止运行"
+// in the language of msgs.
+func (msgs Messages) InputStopRun() string {
+	return Catalog.Format(msgs.locale, "inputStopRun", nil)
+}
+
+// InputOpenTaskDetail says "打开任务详情"
+// in the language the app shows.
+func InputOpenTaskDetail() string { return In(i18n.Locale()).InputOpenTaskDetail() }
+
+// InputOpenTaskDetail says "打开任务详情"
+// in the language of msgs.
+func (msgs Messages) InputOpenTaskDetail() string {
+	return Catalog.Format(msgs.locale, "inputOpenTaskDetail", nil)
+}
+
+// InputSendToBackground says "先放后台"
+// in the language the app shows.
+func InputSendToBackground() string { return In(i18n.Locale()).InputSendToBackground() }
+
+// InputSendToBackground says "先放后台"
+// in the language of msgs.
+func (msgs Messages) InputSendToBackground() string {
+	return Catalog.Format(msgs.locale, "inputSendToBackground", nil)
+}
+
+// TaskReconfigure says "重新配置"
+// in the language the app shows.
+func TaskReconfigure() string { return In(i18n.Locale()).TaskReconfigure() }
+
+// TaskReconfigure says "重新配置"
+// in the language of msgs.
+func (msgs Messages) TaskReconfigure() string {
+	return Catalog.Format(msgs.locale, "taskReconfigure", nil)
+}
+
+// TaskSetupFailed says "启动配置失败"
+// in the language the app shows.
+func TaskSetupFailed() string { return In(i18n.Locale()).TaskSetupFailed() }
+
+// TaskSetupFailed says "启动配置失败"
+// in the language of msgs.
+func (msgs Messages) TaskSetupFailed() string {
+	return Catalog.Format(msgs.locale, "taskSetupFailed", nil)
+}
+
+// RunPhaseLabel says "阶段"
+// in the language the app shows.
+func RunPhaseLabel() string { return In(i18n.Locale()).RunPhaseLabel() }
+
+// RunPhaseLabel says "阶段"
+// in the language of msgs.
+func (msgs Messages) RunPhaseLabel() string {
+	return Catalog.Format(msgs.locale, "runPhaseLabel", nil)
+}
+
+// RunPhaseSetup says "配置"
+// in the language the app shows.
+func RunPhaseSetup() string { return In(i18n.Locale()).RunPhaseSetup() }
+
+// RunPhaseSetup says "配置"
+// in the language of msgs.
+func (msgs Messages) RunPhaseSetup() string {
+	return Catalog.Format(msgs.locale, "runPhaseSetup", nil)
+}

@@ -151,6 +151,16 @@ func TestParseMetaInvalid(t *testing.T) {
 			src:  "-- @name 任务\n-- @cron */5 * * * * *\n-- @param token label=\"未闭合\n",
 			want: "第 3 行: @param 的双引号未闭合",
 		},
+		{
+			name: "setup 带取值",
+			src:  "-- @name 任务\n-- @cron */5 * * * * *\n-- @setup yes\n",
+			want: "第 3 行: @setup 不需要取值",
+		},
+		{
+			name: "setup 重复声明",
+			src:  "-- @name 任务\n-- @cron */5 * * * * *\n-- @setup\n-- @setup\n",
+			want: "第 4 行: @setup 与第 3 行的声明重复",
+		},
 	}
 
 	for _, tc := range cases {
@@ -166,5 +176,65 @@ func TestParseMetaInvalid(t *testing.T) {
 				t.Errorf("错误信息 %q 未包含文件路径", err.Error())
 			}
 		})
+	}
+}
+
+func TestParseMetaSetupFlag(t *testing.T) {
+	source := "\ufeff-- @name 任务\r\n-- @cron */5 * * * * *\r\n-- @setup\r\nprint(1)\r\n"
+	meta, err := ParseMeta("tasks/setup.lua", []byte(source))
+	if err != nil {
+		t.Fatalf("解析 @setup 失败: %v", err)
+	}
+	if !meta.Setup {
+		t.Errorf("meta.Setup = false，期望 true")
+	}
+
+	plain, err := ParseMeta("tasks/plain.lua", []byte("-- @name 任务\n-- @cron */5 * * * * *\nprint(1)\n"))
+	if err != nil {
+		t.Fatalf("解析普通脚本失败: %v", err)
+	}
+	if plain.Setup {
+		t.Errorf("未声明 @setup 时 meta.Setup 应为 false")
+	}
+}
+
+func TestScriptHasSetup(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{
+			name:   "头部声明",
+			source: "\ufeff-- 注释\r\n\r\n-- @setup\r\npulse.run(function() end)\r\n",
+			want:   true,
+		},
+		{
+			name:   "未声明",
+			source: "-- @name 任务\npulse.log(1)\n",
+			want:   false,
+		},
+		{
+			name:   "代码之后不算头部",
+			source: "pulse.log(1)\n-- @setup\n",
+			want:   false,
+		},
+		{
+			name:   "普通注释里提到不算",
+			source: "-- 说明：本脚本不用 @setup\npulse.log(1)\n",
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeScript(t, dir, tc.name+".lua", tc.source)
+			if got := ScriptHasSetup(path); got != tc.want {
+				t.Errorf("ScriptHasSetup = %v，期望 %v", got, tc.want)
+			}
+		})
+	}
+	if ScriptHasSetup(dir + "/missing.lua") {
+		t.Error("读不到脚本时 ScriptHasSetup 应返回 false")
 	}
 }

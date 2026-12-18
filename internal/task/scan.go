@@ -132,6 +132,7 @@ func (s *Store) scanTaskDir(dir, dirName string, taken func(string) bool) Task {
 	}
 
 	t.Path = entry
+	t.HasSetup = luaexec.ScriptHasSetup(entry)
 	t.Spec = file.Spec
 	t.Enabled = file.EnabledValue()
 	t.Values = file.Values

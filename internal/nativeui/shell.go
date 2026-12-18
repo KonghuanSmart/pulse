@@ -10,6 +10,8 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+
+	"pulse/locales"
 )
 
 var navPages = []struct {
@@ -93,13 +95,16 @@ func (a *App) navItem(c *ui.Context, tk *theme.Tokens, id pageID, label string) 
 		ui.Text(c, label).FontSize(14).FontWeight(500).TextColor(text).SingleLine()
 		if id == pageTasks {
 			badgeCount := a.tasks.RunningCount
-			if a.qr.firstWaiting() != nil {
+			if entry := a.qr.firstWaiting(); entry != nil {
 				ui.Box(c).Grow(1)
 				tagColor := display.TagWarning
-				if a.qr.expireAny() {
+				label := "待扫码"
+				if entry.isInput() {
+					label = locales.InputWaitingBadge()
+				} else if a.qr.expireAny() {
 					tagColor = display.TagError
 				}
-				display.Tag(c, "待扫码", display.TagProps{
+				display.Tag(c, label, display.TagProps{
 					Variant: display.TagSolid,
 					Color:   tagColor,
 					Size:    theme.Small,

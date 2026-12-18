@@ -88,9 +88,15 @@ func runStatus(s service.Status, text string) (tone, string) {
 }
 
 // qrRunTone 返回等扫码阶段的提示等级：待扫码与已扫码用警告色，过期用错误色；
-// 已确认或没有二维码时返回 false，仍按运行状态本身着色。
+// 等待输入用警告色；已确认或没有等待项时返回 false，仍按运行状态本身着色。
 func qrRunTone(r service.RunRow) (tone, bool) {
-	if !r.Active || r.QR == nil {
+	if !r.Active {
+		return toneMuted, false
+	}
+	if r.Input != nil {
+		return toneWarn, true
+	}
+	if r.QR == nil {
 		return toneMuted, false
 	}
 	switch r.QR.Status {

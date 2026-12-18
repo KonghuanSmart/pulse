@@ -10,6 +10,7 @@ import (
 	"pulse/internal/luaexec"
 	"pulse/internal/runner"
 	"pulse/internal/task"
+	"pulse/locales"
 )
 
 const beijingOffset = 8 * 60 * 60
@@ -44,7 +45,9 @@ type TaskRow struct {
 	// Script 是脚本库里的 script-id：同一个值的任务共用一份脚本（源任务与克隆体）。
 	Script string `json:"script"`
 	// ScriptPath 是共用脚本的路径，脚本库不在扫描目录里，界面只能从这里拿到它。
-	ScriptPath   string     `json:"scriptPath"`
+	ScriptPath string `json:"scriptPath"`
+	// HasSetup 表示脚本头部声明了 -- @setup，任务支持配置阶段。
+	HasSetup     bool       `json:"hasSetup"`
 	Cron         string     `json:"cron"`
 	Enabled      bool       `json:"enabled"`
 	Running      bool       `json:"running"`
@@ -75,10 +78,11 @@ type TaskDetail struct {
 }
 
 type TaskEdit struct {
-	ID     string            `json:"id"`
-	Name   string            `json:"name"`
-	Cron   string            `json:"cron"`
-	Values map[string]string `json:"values"`
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Cron    string            `json:"cron"`
+	Values  map[string]string `json:"values"`
+	Enabled *bool             `json:"enabled,omitempty"`
 }
 
 // RunQRRow 是运行中二维码的界面数据：Status 取 pending / scanned / confirmed / expired，
@@ -94,27 +98,60 @@ type RunQRRow struct {
 	Waiting     bool   `json:"waiting"`
 }
 
+// RunInputButtonRow 是表单字段旁的内嵌动作按钮：Sending 表示回调执行中，
+// CooldownEndsMs 是冷却截止时刻（UTC 毫秒，0 表示不在冷却中）。
+type RunInputButtonRow struct {
+	Label          string `json:"label"`
+	CooldownSec    int    `json:"cooldownSec,omitempty"`
+	CooldownEndsMs int64  `json:"cooldownEndsMs,omitempty"`
+	Sending        bool   `json:"sending,omitempty"`
+}
+
+// RunInputFieldRow 是运行中表单的一个字段声明。
+type RunInputFieldRow struct {
+	Key         string             `json:"key"`
+	Label       string             `json:"label"`
+	Type        string             `json:"type"`
+	Placeholder string             `json:"placeholder,omitempty"`
+	MaxLength   int                `json:"maxLength"`
+	Required    bool               `json:"required"`
+	Button      *RunInputButtonRow `json:"button,omitempty"`
+}
+
+// RunInputRow 是运行中待用户提交的表单：只包含请求 id 与字段声明，
+// 不包含用户已输入的值。提交时用 RequestID 校验请求是否仍然有效。
+type RunInputRow struct {
+	RequestID   string             `json:"requestId"`
+	Title       string             `json:"title"`
+	Hint        string             `json:"hint,omitempty"`
+	SubmitLabel string             `json:"submitLabel,omitempty"`
+	Fields      []RunInputFieldRow `json:"fields"`
+}
+
 type RunRow struct {
 	ID     string `json:"id"`
 	TaskID string `json:"taskId"`
 	// TaskName 是这条运行所属任务的显示名；任务已被删除时退回任务 id，
 	// 保证历史记录仍然读得懂。
-	TaskName    string    `json:"taskName"`
-	Mode        string    `json:"mode"`
-	Status      Status    `json:"status"`
-	StatusText  string    `json:"statusText"`
-	Time        string    `json:"time"`
-	FiredMs     int64     `json:"firedMs"`
-	FinishedMs  int64     `json:"finishedMs"`
-	ScheduledMs int64     `json:"scheduledMs"`
-	Duration    string    `json:"duration"`
-	Code        string    `json:"code"`
-	Manual      bool      `json:"manual"`
-	SkewMs      *float64  `json:"skew"`
-	TaskSkewMs  *float64  `json:"taskSkew"`
-	Error       string    `json:"error,omitempty"`
-	Active      bool      `json:"active"`
-	QR          *RunQRRow `json:"qr,omitempty"`
+	TaskName string `json:"taskName"`
+	Mode     string `json:"mode"`
+	// Phase 只在配置阶段运行时为 "setup"，普通运行留空。
+	Phase       string       `json:"phase,omitempty"`
+	Status      Status       `json:"status"`
+	StatusText  string       `json:"statusText"`
+	Time        string       `json:"time"`
+	FiredMs     int64        `json:"firedMs"`
+	FinishedMs  int64        `json:"finishedMs"`
+	ScheduledMs int64        `json:"scheduledMs"`
+	Duration    string       `json:"duration"`
+	Code        string       `json:"code"`
+	Manual      bool         `json:"manual"`
+	SkewMs      *float64     `json:"skew"`
+	TaskSkewMs  *float64     `json:"taskSkew"`
+	Error       string       `json:"error,omitempty"`
+	Active      bool         `json:"active"`
+	QR          *RunQRRow    `json:"qr,omitempty"`
+	Input       *RunInputRow `json:"input,omitempty"`
 }
 
 type LogLineView struct {
@@ -282,6 +319,7 @@ func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running m
 		Name:        tk.Name(),
 		Script:      tk.Script,
 		ScriptPath:  tk.Path,
+		HasSetup:    tk.HasSetup,
 		Cron:        tk.Cron(),
 		Enabled:     tk.Enabled,
 		Running:     running[tk.ID],
@@ -340,9 +378,12 @@ func (c *Core) taskRows() ([]TaskRow, error) {
 	return rows, nil
 }
 
-// waitingStatusText 把二维码等待阶段的运行状态写成列表里的文案；
-// 已确认或没有二维码时仍是正常的「运行中」。
-func waitingStatusText(qr *RunQRRow) string {
+// waitingStatusText 把等待阶段的运行状态写成列表里的文案：等待输入优先，
+// 其次按二维码阶段；已确认或没有任何等待时仍是正常的「运行中」。
+func waitingStatusText(qr *RunQRRow, input *RunInputRow) string {
+	if input != nil {
+		return locales.InputWaiting()
+	}
 	if qr == nil {
 		return "运行中"
 	}
@@ -357,18 +398,20 @@ func waitingStatusText(qr *RunQRRow) string {
 	return "运行中"
 }
 
-// activeRunRow 把一次活动运行整理成运行列表的一行：等扫码的运行按二维码阶段改文案，
+// activeRunRow 把一次活动运行整理成运行列表的一行：等待输入或扫码的运行按等待阶段改文案，
 // 但仍是活动运行，Status、Active 与计时口径都不变。
 func activeRunRow(run *ActiveRun, taskName string) RunRow {
 	fired := run.Started.UnixMilli()
 	qr := run.QR()
+	input := run.Input()
 	return RunRow{
 		ID:          run.RunID,
 		TaskID:      run.TaskID,
 		TaskName:    taskName,
 		Mode:        modeLabel(runner.ModeLua),
+		Phase:       run.Phase,
 		Status:      StatusRunning,
-		StatusText:  waitingStatusText(qr),
+		StatusText:  waitingStatusText(qr, input),
 		Time:        formatStampMs(fired),
 		FiredMs:     fired,
 		ScheduledMs: run.Scheduled,
@@ -377,6 +420,7 @@ func activeRunRow(run *ActiveRun, taskName string) RunRow {
 		Manual:      run.Manual,
 		Active:      true,
 		QR:          qr,
+		Input:       input,
 	}
 }
 
@@ -386,6 +430,7 @@ func recordRow(rec runner.RunRecord, taskName string) RunRow {
 		TaskID:      rec.TaskID,
 		TaskName:    taskName,
 		Mode:        modeLabel(rec.Mode),
+		Phase:       rec.Phase,
 		Status:      statusOf(rec),
 		StatusText:  statusText(rec),
 		Time:        formatStampMs(rec.FiredMs),

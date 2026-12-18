@@ -20,6 +20,7 @@ import (
 //	@desc   <说明>                       可选
 //	@cron   <5 段或 6 段 cron>            必填
 //	@timeout <单次执行超时秒数>            可选，未声明或声明 0 时使用默认上限
+//	@setup                                可选，声明脚本提供配置阶段（pulse.setup / pulse.run 双钩子）
 //	@param  <key> label="..." type=text default="..." required secret options="a,b"
 //
 // 未知指令只打警告不阻断：任务仍然可用、可调度，避免因为一行 @author 之类的注释整任务不可用。
@@ -28,7 +29,9 @@ type Meta struct {
 	Desc       string
 	Cron       string
 	TimeoutSec int
-	Params     []MetaParam
+	// Setup 表示脚本头部声明了 @setup，支持配置阶段。
+	Setup  bool
+	Params []MetaParam
 }
 
 // MetaParam 是 .lua 任务声明的一个参数。
@@ -59,6 +62,42 @@ func ParseMetaFile(path string) (Meta, error) {
 	return ParseMeta(path, raw)
 }
 
+// ScriptHasSetup 报告脚本头部注释是否声明了 @setup。
+// 读不到脚本时返回 false，缺脚本由扫描统一标为不可用。
+func ScriptHasSetup(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return hasSetupHeader(raw)
+}
+
+// hasSetupHeader 只查头部注释里的 @setup，不要求 @name / @cron 等其他元数据。
+func hasSetupHeader(src []byte) bool {
+	for i, raw := range strings.Split(string(src), "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if i == 0 {
+			line = strings.TrimPrefix(line, "\ufeff")
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "--") {
+			return false
+		}
+		body := strings.TrimSpace(strings.TrimPrefix(trimmed, "--"))
+		if !strings.HasPrefix(body, "@") {
+			continue
+		}
+		directive, _ := splitDirective(body)
+		if directive == "setup" {
+			return true
+		}
+	}
+	return false
+}
+
 // ParseMeta 解析 Lua 源码的头部注释元数据。path 只用于错误信息与脚本名。
 func ParseMeta(path string, src []byte) (Meta, error) {
 	meta := Meta{}
@@ -85,7 +124,7 @@ func ParseMeta(path string, src []byte) (Meta, error) {
 
 		directive, rest := splitDirective(body)
 		switch directive {
-		case "name", "desc", "cron", "timeout":
+		case "name", "desc", "cron", "timeout", "setup":
 			if prev, ok := declared[directive]; ok {
 				return Meta{}, parseError(path, lineNo, "@%s 与第 %d 行的声明重复", directive, prev)
 			}
@@ -111,6 +150,11 @@ func ParseMeta(path string, src []byte) (Meta, error) {
 				return Meta{}, parseError(path, lineNo, "@timeout 要求非负整数秒，实际为 %q", rest)
 			}
 			meta.TimeoutSec = sec
+		case "setup":
+			if rest != "" {
+				return Meta{}, parseError(path, lineNo, "@setup 不需要取值，实际为 %q", rest)
+			}
+			meta.Setup = true
 		case "param":
 			p, err := parseParam(rest)
 			if err != nil {

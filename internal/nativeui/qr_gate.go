@@ -2,7 +2,7 @@ package nativeui
 
 import (
 	"fmt"
-	"slices"
+	"reflect"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -17,23 +17,35 @@ import (
 	"pulse/internal/service"
 )
 
-// qrWaiting 是一次还在等用户扫码的运行：数据来自运行行上的 RunQRRow。
+// qrWaiting 是一条等待用户处理的运行：扫码或表单输入。
+// 两者共用同一份状态，供侧栏徽标、跨页提示条、任务详情与聚焦弹窗展示。
 type qrWaiting struct {
 	runID  string
 	taskID string
 	name   string
 	qr     service.RunQRRow
+	input  *service.RunInputRow
 }
 
-// qrGate 收集所有带二维码的运行，供侧栏徽标、跨页提示条、任务详情与聚焦弹窗共用。
-// 已确认（confirmed）的运行仍保留在列表里用于收尾展示，但不再算「等待扫码」。
+func (e *qrWaiting) isInput() bool { return e.input != nil }
+
+// confirmed 报告这条运行是不是已经确认完成、只剩收尾展示的二维码。
+func (e *qrWaiting) confirmed() bool {
+	return !e.isInput() && e.qr.Status == luaexec.QRConfirmed
+}
+
+// qrGate 收集所有等待用户处理的运行，供侧栏徽标、跨页提示条、任务详情与聚焦弹窗共用。
+// 已确认（confirmed）的扫码运行仍保留在列表里用于收尾展示，但不再算「等待处理」。
 type qrGate struct {
-	entries []qrWaiting
-	focus   string
-	open    bool
+	entries   []qrWaiting
+	focus     string
+	open      bool
+	drafts    map[string]*inputDraft
+	seenInput map[string]bool
 }
 
-// adopt 用新的运行列表与任务名刷新扫码状态，报告有没有要重画的变化。
+// adopt 用新的运行列表与任务名刷新等待状态，报告有没有要重画的变化。
+// 新出现的表单请求（按请求 id 区分）会自动聚焦并弹出弹窗。
 func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) bool {
 	names := make(map[string]string, len(tasks))
 	for _, t := range tasks {
@@ -41,12 +53,21 @@ func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) bool {
 	}
 	entries := make([]qrWaiting, 0, len(runs))
 	for _, r := range runs {
-		if r.QR == nil {
-			continue
-		}
 		name := names[r.TaskID]
 		if name == "" {
 			name = r.TaskID
+		}
+		if r.Input != nil {
+			entries = append(entries, qrWaiting{
+				runID:  r.ID,
+				taskID: r.TaskID,
+				name:   name,
+				input:  r.Input,
+			})
+			continue
+		}
+		if r.QR == nil {
+			continue
 		}
 		entries = append(entries, qrWaiting{
 			runID:  r.ID,
@@ -55,8 +76,14 @@ func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) bool {
 			qr:     *r.QR,
 		})
 	}
-	changed := !slices.Equal(s.entries, entries)
+	changed := !waitEntriesEqual(s.entries, entries)
 	s.entries = entries
+	s.pruneInputs()
+	if runID := s.adoptNewInputs(); runID != "" {
+		s.focus = runID
+		s.open = true
+		changed = true
+	}
 	if !s.has(s.focus) {
 		next := ""
 		if e := s.firstWaiting(); e != nil {
@@ -74,6 +101,73 @@ func (s *qrGate) adopt(runs []service.RunRow, tasks []service.TaskRow) bool {
 	return changed
 }
 
+// waitEntriesEqual 按值比较两份等待项：每次同步都会新建行数据，不能只比指针。
+func waitEntriesEqual(a, b []qrWaiting) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].runID != b[i].runID || a[i].taskID != b[i].taskID || a[i].name != b[i].name {
+			return false
+		}
+		if !reflect.DeepEqual(a[i].qr, b[i].qr) || !reflect.DeepEqual(a[i].input, b[i].input) {
+			return false
+		}
+	}
+	return true
+}
+
+// adoptNewInputs 记下新出现的表单请求 id，返回第一个新请求所属的运行。
+// 已见过的请求（例如用户点了「先放后台」）不会重复弹窗。
+func (s *qrGate) adoptNewInputs() string {
+	active := make(map[string]bool, len(s.entries))
+	newRun := ""
+	for i := range s.entries {
+		if s.entries[i].input == nil {
+			continue
+		}
+		requestID := s.entries[i].input.RequestID
+		active[requestID] = true
+		if !s.seenInput[requestID] && newRun == "" {
+			newRun = s.entries[i].runID
+		}
+	}
+	for id := range s.seenInput {
+		if !active[id] {
+			delete(s.seenInput, id)
+		}
+	}
+	if newRun != "" {
+		if s.seenInput == nil {
+			s.seenInput = make(map[string]bool)
+		}
+		for id := range active {
+			s.seenInput[id] = true
+		}
+	}
+	return newRun
+}
+
+// pruneInputs 清掉已经不在等待列表里的表单草稿与请求记录。
+func (s *qrGate) pruneInputs() {
+	active := make(map[string]bool, len(s.entries))
+	for i := range s.entries {
+		if s.entries[i].input != nil {
+			active[s.entries[i].input.RequestID] = true
+		}
+	}
+	for id := range s.drafts {
+		if !active[id] {
+			delete(s.drafts, id)
+		}
+	}
+	for id := range s.seenInput {
+		if !active[id] {
+			delete(s.seenInput, id)
+		}
+	}
+}
+
 func (s *qrGate) has(runID string) bool {
 	for i := range s.entries {
 		if s.entries[i].runID == runID {
@@ -83,10 +177,15 @@ func (s *qrGate) has(runID string) bool {
 	return false
 }
 
-// banner 返回第一个仍需要用户处理（待扫码 / 已扫码 / 已过期）的运行。
+// firstWaiting 返回第一个仍需要用户处理（等待输入优先，其次待扫码 / 已扫码 / 已过期）的运行。
 func (s *qrGate) firstWaiting() *qrWaiting {
 	for i := range s.entries {
-		if s.entries[i].qr.Status != luaexec.QRConfirmed {
+		if s.entries[i].isInput() {
+			return &s.entries[i]
+		}
+	}
+	for i := range s.entries {
+		if !s.entries[i].confirmed() {
 			return &s.entries[i]
 		}
 	}
@@ -96,7 +195,7 @@ func (s *qrGate) firstWaiting() *qrWaiting {
 func (s *qrGate) activeEntries() []*qrWaiting {
 	out := make([]*qrWaiting, 0, len(s.entries))
 	for i := range s.entries {
-		if s.entries[i].qr.Status != luaexec.QRConfirmed {
+		if !s.entries[i].confirmed() {
 			out = append(out, &s.entries[i])
 		}
 	}
@@ -105,7 +204,7 @@ func (s *qrGate) activeEntries() []*qrWaiting {
 
 func (s *qrGate) expireAny() bool {
 	for i := range s.entries {
-		if s.entries[i].qr.Status == luaexec.QRExpired {
+		if !s.entries[i].isInput() && s.entries[i].qr.Status == luaexec.QRExpired {
 			return true
 		}
 	}
@@ -114,7 +213,7 @@ func (s *qrGate) expireAny() bool {
 
 func (s *qrGate) forTask(taskID string) *qrWaiting {
 	for i := range s.entries {
-		if s.entries[i].taskID == taskID && s.entries[i].qr.Status != luaexec.QRConfirmed {
+		if s.entries[i].taskID == taskID && !s.entries[i].confirmed() {
 			return &s.entries[i]
 		}
 	}
@@ -210,10 +309,14 @@ func fmtQRCountdown(sec int) string {
 	return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
 }
 
-// qrGlobalBanner 渲染主区域顶部的跨页等待扫码提示条，用户在任意页面都能立即看到并一键打开扫码弹窗。
+// qrGlobalBanner 渲染主区域顶部的跨页等待提示条，用户在任意页面都能立即看到并一键打开弹窗。
 func (a *App) qrGlobalBanner(c *ui.Context, tk *theme.Tokens) {
 	entry := a.qr.firstWaiting()
 	if entry == nil {
+		return
+	}
+	if entry.isInput() {
+		a.inputGlobalBanner(c, tk, entry)
 		return
 	}
 	accent := toneColor(tk, qrTone(entry.qr.Status))
@@ -299,10 +402,14 @@ func (a *App) qrCodeBox(c *ui.Context, tk *theme.Tokens, entry *qrWaiting, size 
 	})
 }
 
-// qrDetailSection 渲染任务详情「运行概况」顶部的等待扫码卡片。
+// qrDetailSection 渲染任务详情「运行概况」顶部的等待处理卡片：等待输入与扫码共用这张卡。
 func (a *App) qrDetailSection(c *ui.Context, tk *theme.Tokens) {
 	entry := a.qr.forTask(a.detail.id)
 	if entry == nil {
+		return
+	}
+	if entry.isInput() {
+		a.inputDetailSection(c, tk, entry)
 		return
 	}
 	accent := toneColor(tk, qrTone(entry.qr.Status))
@@ -350,11 +457,15 @@ func (a *App) openQRModal(runID string) {
 	a.invalidate()
 }
 
-// modalQR 渲染聚焦扫码弹窗：固定居中 440px，展示大尺寸二维码、实时倒计时与安全操作栏。
+// modalQR 渲染聚焦等待弹窗：扫码与表单共用弹窗，固定居中 440px。
 func (a *App) modalQR(c *ui.Context, tk *theme.Tokens) {
 	entry := a.qr.focused()
 	if entry == nil {
 		a.qr.open = false
+		return
+	}
+	if entry.isInput() {
+		a.modalInput(c, tk, entry)
 		return
 	}
 	feedback.Modal(c, &a.qr.open, feedback.ModalProps{

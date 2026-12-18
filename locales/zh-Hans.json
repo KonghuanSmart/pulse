@@ -1,3 +1,17 @@
 {
-  "@@locale": "zh-Hans"
+  "@@locale": "zh-Hans",
+  "inputWaiting": "等待输入",
+  "inputWaitingBadge": "待输入",
+  "inputWaitingHint": "请填写表单以继续运行",
+  "inputFillForm": "填写表单",
+  "inputSubmit": "提交",
+  "inputButtonSending": "发送中…",
+  "inputLocateTask": "定位任务",
+  "inputStopRun": "终止运行",
+  "inputOpenTaskDetail": "打开任务详情",
+  "inputSendToBackground": "先放后台",
+  "taskReconfigure": "重新配置",
+  "taskSetupFailed": "启动配置失败",
+  "runPhaseLabel": "阶段",
+  "runPhaseSetup": "配置"
 }

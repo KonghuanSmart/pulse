@@ -390,3 +390,33 @@ func TestSignatureTracksTaskFiles(t *testing.T) {
 		t.Fatalf("task.json 变化后签名应变化")
 	}
 }
+
+func TestScanDetectsSetupScript(t *testing.T) {
+	store := newStore(t)
+	scanDir := t.TempDir()
+	const setupID = "t-1a2b3c"
+	const plainID = "t-1a2b3d"
+	setupSpec := File{ID: setupID, Spec: Spec{Name: "配置任务", Cron: "0 1 0 * * *"}}
+	writeTask(t, filepath.Join(scanDir, setupID), "-- @setup\npulse.run(function() end)\n", &setupSpec)
+	plainSpec := File{ID: plainID, Spec: Spec{Name: "普通任务", Cron: "0 1 0 * * *"}}
+	writeTask(t, filepath.Join(scanDir, plainID), "pulse.log(\"plain\")\n", &plainSpec)
+
+	tasks := scan(t, store, scanDir)
+	if len(tasks) != 2 {
+		t.Fatalf("应扫到 2 个任务，实际 %d", len(tasks))
+	}
+	setupTask := tasks[0]
+	if setupTask.ID != setupID {
+		setupTask = tasks[1]
+	}
+	if !setupTask.HasSetup {
+		t.Errorf("声明了 @setup 的脚本应标记 HasSetup，实际 %+v", setupTask)
+	}
+	plainTask := tasks[0]
+	if plainTask.ID != plainID {
+		plainTask = tasks[1]
+	}
+	if plainTask.HasSetup {
+		t.Errorf("未声明 @setup 的脚本不应标记 HasSetup，实际 %+v", plainTask)
+	}
+}

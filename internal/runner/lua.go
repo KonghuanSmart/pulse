@@ -26,10 +26,11 @@ func (r *Runner) CloseLua(taskID string) { r.lua.Close(taskID) }
 
 // LuaRequest 是一次内嵌 Lua 运行的输入。
 type LuaRequest struct {
-	Task   task.Task
-	Meta   Meta
-	Params map[string]string
-	OnLine LineHook
+	Task    task.Task
+	Meta    Meta
+	Params  map[string]string
+	OnLine  LineHook
+	OnInput luaexec.InputHook
 }
 
 // RunLua 在面板进程内跑一次 Lua 任务并返回运行记录。
@@ -60,6 +61,7 @@ func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err
 		RunID:      meta.RunID,
 		TargetMs:   meta.ScheduledMs,
 		Params:     req.Params,
+		Phase:      meta.Phase,
 		OnLine: func(stream, line string) {
 			// 事件行落盘前把二维码内容换成占位文本；界面拿到的仍是原值。
 			logged := line
@@ -71,6 +73,7 @@ func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err
 				req.OnLine(stream, truncateLine(line))
 			}
 		},
+		OnInput: req.OnInput,
 	})
 
 	rec = meta.record(result.Status)
@@ -81,6 +84,10 @@ func (r *Runner) RunLua(ctx context.Context, req LuaRequest) (rec RunRecord, err
 	rec.Error = result.Error
 	if result.Status == StatusTimeout {
 		rec.Error = fmt.Sprintf("超过 %d 秒被终止", int(timeout/time.Second))
+	}
+	if rec.Error != "" {
+		// 把失败原因写进运行日志，日志页能直接看到报错内容。
+		log.WriteLine("err", truncateLine(rec.Error))
 	}
 	return rec, r.history.Record(rec)
 }

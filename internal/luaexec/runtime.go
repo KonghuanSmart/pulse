@@ -45,6 +45,11 @@ type Request struct {
 	Params map[string]string
 	// OnLine 接收每一行日志，stream 取 "out" 或 "err"。
 	OnLine func(stream, line string)
+	// OnInput 接收 pulse.input 的输入请求，返回接收用户提交键值表的通道；
+	// 为 nil 时 pulse.input 直接报错。
+	OnInput InputHook
+	// Phase 是本次运行阶段：空或 "run" 为运行阶段，"setup" 为配置阶段。
+	Phase string
 }
 
 // Result 是一次 Lua 运行的观测结果，字段口径与 runner.RunRecord 对齐。
@@ -148,10 +153,14 @@ type taskRuntime struct {
 	pulse   *lua.LTable
 	fn      *lua.LFunction
 	src     [sha256.Size]byte
-	broken  bool
-	client  *http.Client
-	store   *kvStore
-	current *runContext
+	// hasSetup 表示当前脚本头部声明了 @setup，走 pulse.setup / pulse.run 双钩子。
+	hasSetup bool
+	setupFn  *lua.LFunction
+	runFn    *lua.LFunction
+	broken   bool
+	client   *http.Client
+	store    *kvStore
+	current  *runContext
 }
 
 // runContext 是单次运行期间可变的上下文，只在串行执行期间有效。
@@ -160,6 +169,8 @@ type runContext struct {
 	targetMs int64
 	params   map[string]string
 	onLine   func(stream, line string)
+	onInput  InputHook
+	phase    string
 	started  time.Time
 
 	firstMs    float64
@@ -192,6 +203,8 @@ func (rt *taskRuntime) run(ctx context.Context, req Request) (res Result) {
 		targetMs: req.TargetMs,
 		params:   req.Params,
 		onLine:   req.OnLine,
+		onInput:  req.OnInput,
+		phase:    normalizePhase(req.Phase),
 		started:  time.Now(),
 	}
 	rt.current = rc
@@ -229,7 +242,15 @@ func (rt *taskRuntime) run(ctx context.Context, req Request) (res Result) {
 		rt.l.RemoveContext()
 	}()
 
-	err, panicked := rt.callScript()
+	if !rt.hasSetup && rc.phase == PhaseSetup {
+		res.Status = StatusFailed
+		res.Code = -1
+		res.Error = "脚本未声明 -- @setup，不能运行配置阶段：请在脚本头部添加 -- @setup 并改用 pulse.setup / pulse.run 双钩子结构"
+		return res
+	}
+	// 双钩子在每次运行开头重新注册：顶层先执行，再按阶段调用对应回调。
+	rt.setupFn, rt.runFn = nil, nil
+	err, panicked := rt.callScript(rc.phase)
 	if err == nil {
 		return res
 	}
@@ -278,6 +299,7 @@ func (rt *taskRuntime) buildState(source []byte) error {
 	rt.l = state
 	rt.pulse = state.NewTable()
 	state.SetGlobal("pulse", rt.pulse)
+	rt.hasSetup = hasSetupHeader(source)
 	rt.installPulse()
 
 	fn, err := state.Load(bytes.NewReader(source), rt.path)
@@ -296,6 +318,9 @@ func (rt *taskRuntime) resetState() {
 	rt.l = nil
 	rt.pulse = nil
 	rt.fn = nil
+	rt.hasSetup = false
+	rt.setupFn = nil
+	rt.runFn = nil
 	rt.broken = false
 }
 
@@ -310,8 +335,9 @@ func (rt *taskRuntime) bindRun(rc *runContext) {
 	rt.pulse.RawSetString("args", args)
 }
 
-// callScript 执行脚本 chunk。Lua 报错与 Go 侧 panic 都转成 error，不带崩面板。
-func (rt *taskRuntime) callScript() (err error, panicked bool) {
+// callScript 执行脚本 chunk；声明了 @setup 的脚本先执行顶层，再按阶段调用
+// pulse.setup / pulse.run 注册的回调。Lua 报错与 Go 侧 panic 都转成 error，不带崩面板。
+func (rt *taskRuntime) callScript(phase string) (err error, panicked bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			panicked = true
@@ -321,10 +347,32 @@ func (rt *taskRuntime) callScript() (err error, panicked bool) {
 	if rt.fn == nil {
 		return fmt.Errorf("Lua 任务 %s 尚未编译", rt.path), false
 	}
-	if callErr := rt.l.CallByParam(lua.P{Fn: rt.fn, NRet: 0, Protect: true}); callErr != nil {
+	if callErr := rt.callFn(rt.fn); callErr != nil {
+		return fmt.Errorf("%s", errText(callErr)), false
+	}
+	if !rt.hasSetup {
+		return nil, false
+	}
+	var hook *lua.LFunction
+	var missing string
+	if phase == PhaseSetup {
+		hook = rt.setupFn
+		missing = "脚本未注册配置回调：请在 app.lua 顶层调用 pulse.setup(fn) 并把配置阶段逻辑放进该函数"
+	} else {
+		hook = rt.runFn
+		missing = "脚本未注册运行回调：请在 app.lua 顶层调用 pulse.run(fn) 并把运行阶段逻辑放进该函数"
+	}
+	if hook == nil {
+		return fmt.Errorf("%s", missing), false
+	}
+	if callErr := rt.callFn(hook); callErr != nil {
 		return fmt.Errorf("%s", errText(callErr)), false
 	}
 	return nil, false
+}
+
+func (rt *taskRuntime) callFn(fn *lua.LFunction) error {
+	return rt.l.CallByParam(lua.P{Fn: fn, NRet: 0, Protect: true})
 }
 
 // emit 输出一行日志，交给本次运行的回调。

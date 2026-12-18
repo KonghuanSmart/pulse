@@ -12,6 +12,7 @@ import (
 
 	"pulse/internal/luaexec"
 	"pulse/internal/service"
+	"pulse/locales"
 )
 
 func (p *Page) header(c *ui.Context, tk *theme.Tokens) {
@@ -144,6 +145,9 @@ func (p *Page) runCard(c *ui.Context, tk *theme.Tokens, r service.RunRow) {
 			}
 		})
 		ui.Row(c).Gap(6).AlignItems(ui.Center).MinWidth(0).Children(func() {
+			if r.Phase == luaexec.PhaseSetup {
+				modeTag(c, tk, locales.RunPhaseSetup())
+			}
 			modeTag(c, tk, r.Mode)
 			meta := "定时脉冲 · " + r.Duration
 			if r.Manual {
@@ -169,10 +173,16 @@ func modeTag(c *ui.Context, tk *theme.Tokens, mode string) ui.Element {
 	return tag
 }
 
-// qrWaitingTag 返回等扫码阶段的标签配色：待扫码与已扫码用警告色，过期用错误色。
-// 已确认或没有二维码时返回 false，仍按运行状态本身着色。
+// qrWaitingTag 返回等待阶段的标签配色：待扫码与已扫码用警告色，过期用错误色；
+// 等待输入用警告色；已确认或没有等待项时返回 false，仍按运行状态本身着色。
 func qrWaitingTag(r service.RunRow) (display.TagColor, bool) {
-	if !r.Active || r.QR == nil {
+	if !r.Active {
+		return display.TagGray, false
+	}
+	if r.Input != nil {
+		return display.TagWarning, true
+	}
+	if r.QR == nil {
 		return display.TagGray, false
 	}
 	switch r.QR.Status {

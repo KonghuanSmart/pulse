@@ -58,8 +58,23 @@ func (p *Pulse) GetTask(id string, runLimit int) (TaskDetail, error) {
 // RunNow 手动触发一次运行。
 func (p *Pulse) RunNow(id string) error { return p.core.RunNow(id) }
 
+// SetupTask 手动触发一次配置阶段运行；与立即运行走同一串行锁与等待输入展示。
+func (p *Pulse) SetupTask(id string) error { return p.core.SetupTask(id) }
+
 // Stop 停止任务正在进行的运行。
 func (p *Pulse) Stop(id string) { p.core.Stop(id) }
+
+// SubmitInput 提交运行中表单的用户输入：runID 与 requestID 必须对应当前待提交表单，
+// 提交值按表单 spec 校验，校验失败时不关闭表单并返回错误。
+func (p *Pulse) SubmitInput(taskID, runID, requestID string, values map[string]string) error {
+	return p.core.SubmitInput(taskID, runID, requestID, values)
+}
+
+// ClickInputButton 点击运行中表单字段的内嵌按钮：回调在等待输入的 Lua 状态上执行，
+// 返回提示文案；回调失败时返回错误且不进入冷却。
+func (p *Pulse) ClickInputButton(taskID, runID, requestID, fieldKey string, values map[string]string) (InputButtonResult, error) {
+	return p.core.ClickInputButton(taskID, runID, requestID, fieldKey, values)
+}
 
 // DeleteTask 彻底删除任务：先停掉运行，再依次清掉运行历史、日志目录、
 // 任务目录与任务数据，最后通知界面刷新。脚本库里已经没有别的任务引用的脚本

@@ -10,6 +10,9 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+
+	"pulse/internal/luaexec"
+	"pulse/locales"
 )
 
 var terminalDarkTheme = func() *ui.Theme {
@@ -89,6 +92,9 @@ func (p *Page) telemetry(c *ui.Context, tk *theme.Tokens) {
 		InsetShadow(0, -1, 0, 0, tk.BorderSecondary)
 	ribbon.Children(func() {
 		if run := p.selectedRun(); run != nil {
+			if run.Phase == luaexec.PhaseSetup {
+				chip(c, tk, locales.RunPhaseLabel()+":", locales.RunPhaseSetup(), tk.Primary, false)
+			}
 			chip(c, tk, "运行模式:", run.Mode, tk.Text, true)
 			chip(c, tk, "开始时刻:", run.Time, tk.Text, true)
 			chip(c, tk, "耗时:", run.Duration, tk.Text, true)
