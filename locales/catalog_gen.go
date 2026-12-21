@@ -174,3 +174,453 @@ func RunPhaseSetup() string { return In(i18n.Locale()).RunPhaseSetup() }
 func (msgs Messages) RunPhaseSetup() string {
 	return Catalog.Format(msgs.locale, "runPhaseSetup", nil)
 }
+
+// CronEveryMinute says "每分钟"
+// in the language the app shows.
+func CronEveryMinute() string { return In(i18n.Locale()).CronEveryMinute() }
+
+// CronEveryMinute says "每分钟"
+// in the language of msgs.
+func (msgs Messages) CronEveryMinute() string {
+	return Catalog.Format(msgs.locale, "cronEveryMinute", nil)
+}
+
+// CronEveryNMinutes says "每 {n} 分钟"
+// in the language the app shows.
+func CronEveryNMinutes(n int) string { return In(i18n.Locale()).CronEveryNMinutes(n) }
+
+// CronEveryNMinutes says "每 {n} 分钟"
+// in the language of msgs.
+func (msgs Messages) CronEveryNMinutes(n int) string {
+	return Catalog.Format(msgs.locale, "cronEveryNMinutes", map[string]any{"n": n})
+}
+
+// CronHourlyAt says "每小时第 {minute} 分"
+// in the language the app shows.
+func CronHourlyAt(minute int) string { return In(i18n.Locale()).CronHourlyAt(minute) }
+
+// CronHourlyAt says "每小时第 {minute} 分"
+// in the language of msgs.
+func (msgs Messages) CronHourlyAt(minute int) string {
+	return Catalog.Format(msgs.locale, "cronHourlyAt", map[string]any{"minute": minute})
+}
+
+// CronDailyAt says "每天 {at}"
+// in the language the app shows.
+func CronDailyAt(at string) string { return In(i18n.Locale()).CronDailyAt(at) }
+
+// CronDailyAt says "每天 {at}"
+// in the language of msgs.
+func (msgs Messages) CronDailyAt(at string) string {
+	return Catalog.Format(msgs.locale, "cronDailyAt", map[string]any{"at": at})
+}
+
+// CronWeeklyAt says "每周{days} {at}"
+// in the language the app shows.
+func CronWeeklyAt(days string, at string) string { return In(i18n.Locale()).CronWeeklyAt(days, at) }
+
+// CronWeeklyAt says "每周{days} {at}"
+// in the language of msgs.
+func (msgs Messages) CronWeeklyAt(days string, at string) string {
+	return Catalog.Format(msgs.locale, "cronWeeklyAt", map[string]any{"days": days, "at": at})
+}
+
+// CronMonthlyAt says "每月 {day} 日 {at}"
+// in the language the app shows.
+func CronMonthlyAt(day int, at string) string { return In(i18n.Locale()).CronMonthlyAt(day, at) }
+
+// CronMonthlyAt says "每月 {day} 日 {at}"
+// in the language of msgs.
+func (msgs Messages) CronMonthlyAt(day int, at string) string {
+	return Catalog.Format(msgs.locale, "cronMonthlyAt", map[string]any{"day": day, "at": at})
+}
+
+// CronCustomDesc says "自定义 cron：{expr}"
+// in the language the app shows.
+func CronCustomDesc(expr string) string { return In(i18n.Locale()).CronCustomDesc(expr) }
+
+// CronCustomDesc says "自定义 cron：{expr}"
+// in the language of msgs.
+func (msgs Messages) CronCustomDesc(expr string) string {
+	return Catalog.Format(msgs.locale, "cronCustomDesc", map[string]any{"expr": expr})
+}
+
+// CronWeekdaySeparator says "、"
+// in the language the app shows.
+func CronWeekdaySeparator() string { return In(i18n.Locale()).CronWeekdaySeparator() }
+
+// CronWeekdaySeparator says "、"
+// in the language of msgs.
+func (msgs Messages) CronWeekdaySeparator() string {
+	return Catalog.Format(msgs.locale, "cronWeekdaySeparator", nil)
+}
+
+// CronWeekdaySun says "日"
+// in the language the app shows.
+func CronWeekdaySun() string { return In(i18n.Locale()).CronWeekdaySun() }
+
+// CronWeekdaySun says "日"
+// in the language of msgs.
+func (msgs Messages) CronWeekdaySun() string {
+	return Catalog.Format(msgs.locale, "cronWeekdaySun", nil)
+}
+
+// CronWeekdayMon says "一"
+// in the language the app shows.
+func CronWeekdayMon() string { return In(i18n.Locale()).CronWeekdayMon() }
+
+// CronWeekdayMon says "一"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayMon() string {
+	return Catalog.Format(msgs.locale, "cronWeekdayMon", nil)
+}
+
+// CronWeekdayTue says "二"
+// in the language the app shows.
+func CronWeekdayTue() string { return In(i18n.Locale()).CronWeekdayTue() }
+
+// CronWeekdayTue says "二"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayTue() string {
+	return Catalog.Format(msgs.locale, "cronWeekdayTue", nil)
+}
+
+// CronWeekdayWed says "三"
+// in the language the app shows.
+func CronWeekdayWed() string { return In(i18n.Locale()).CronWeekdayWed() }
+
+// CronWeekdayWed says "三"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayWed() string {
+	return Catalog.Format(msgs.locale, "cronWeekdayWed", nil)
+}
+
+// CronWeekdayThu says "四"
+// in the language the app shows.
+func CronWeekdayThu() string { return In(i18n.Locale()).CronWeekdayThu() }
+
+// CronWeekdayThu says "四"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayThu() string {
+	return Catalog.Format(msgs.locale, "cronWeekdayThu", nil)
+}
+
+// CronWeekdayFri says "五"
+// in the language the app shows.
+func CronWeekdayFri() string { return In(i18n.Locale()).CronWeekdayFri() }
+
+// CronWeekdayFri says "五"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayFri() string {
+	return Catalog.Format(msgs.locale, "cronWeekdayFri", nil)
+}
+
+// CronWeekdaySat says "六"
+// in the language the app shows.
+func CronWeekdaySat() string { return In(i18n.Locale()).CronWeekdaySat() }
+
+// CronWeekdaySat says "六"
+// in the language of msgs.
+func (msgs Messages) CronWeekdaySat() string {
+	return Catalog.Format(msgs.locale, "cronWeekdaySat", nil)
+}
+
+// CronScheduleLabel says "调度规则"
+// in the language the app shows.
+func CronScheduleLabel() string { return In(i18n.Locale()).CronScheduleLabel() }
+
+// CronScheduleLabel says "调度规则"
+// in the language of msgs.
+func (msgs Messages) CronScheduleLabel() string {
+	return Catalog.Format(msgs.locale, "cronScheduleLabel", nil)
+}
+
+// CronKindEveryNMinutes says "每 N 分钟"
+// in the language the app shows.
+func CronKindEveryNMinutes() string { return In(i18n.Locale()).CronKindEveryNMinutes() }
+
+// CronKindEveryNMinutes says "每 N 分钟"
+// in the language of msgs.
+func (msgs Messages) CronKindEveryNMinutes() string {
+	return Catalog.Format(msgs.locale, "cronKindEveryNMinutes", nil)
+}
+
+// CronKindHourly says "每小时"
+// in the language the app shows.
+func CronKindHourly() string { return In(i18n.Locale()).CronKindHourly() }
+
+// CronKindHourly says "每小时"
+// in the language of msgs.
+func (msgs Messages) CronKindHourly() string {
+	return Catalog.Format(msgs.locale, "cronKindHourly", nil)
+}
+
+// CronKindDaily says "每天"
+// in the language the app shows.
+func CronKindDaily() string { return In(i18n.Locale()).CronKindDaily() }
+
+// CronKindDaily says "每天"
+// in the language of msgs.
+func (msgs Messages) CronKindDaily() string {
+	return Catalog.Format(msgs.locale, "cronKindDaily", nil)
+}
+
+// CronKindWeekly says "每周"
+// in the language the app shows.
+func CronKindWeekly() string { return In(i18n.Locale()).CronKindWeekly() }
+
+// CronKindWeekly says "每周"
+// in the language of msgs.
+func (msgs Messages) CronKindWeekly() string {
+	return Catalog.Format(msgs.locale, "cronKindWeekly", nil)
+}
+
+// CronKindMonthly says "每月"
+// in the language the app shows.
+func CronKindMonthly() string { return In(i18n.Locale()).CronKindMonthly() }
+
+// CronKindMonthly says "每月"
+// in the language of msgs.
+func (msgs Messages) CronKindMonthly() string {
+	return Catalog.Format(msgs.locale, "cronKindMonthly", nil)
+}
+
+// CronKindCustom says "自定义 cron"
+// in the language the app shows.
+func CronKindCustom() string { return In(i18n.Locale()).CronKindCustom() }
+
+// CronKindCustom says "自定义 cron"
+// in the language of msgs.
+func (msgs Messages) CronKindCustom() string {
+	return Catalog.Format(msgs.locale, "cronKindCustom", nil)
+}
+
+// CronEveryPrefix says "每隔"
+// in the language the app shows.
+func CronEveryPrefix() string { return In(i18n.Locale()).CronEveryPrefix() }
+
+// CronEveryPrefix says "每隔"
+// in the language of msgs.
+func (msgs Messages) CronEveryPrefix() string {
+	return Catalog.Format(msgs.locale, "cronEveryPrefix", nil)
+}
+
+// CronMinuteUnit says "分钟"
+// in the language the app shows.
+func CronMinuteUnit() string { return In(i18n.Locale()).CronMinuteUnit() }
+
+// CronMinuteUnit says "分钟"
+// in the language of msgs.
+func (msgs Messages) CronMinuteUnit() string {
+	return Catalog.Format(msgs.locale, "cronMinuteUnit", nil)
+}
+
+// CronHourlyPrefix says "每小时第"
+// in the language the app shows.
+func CronHourlyPrefix() string { return In(i18n.Locale()).CronHourlyPrefix() }
+
+// CronHourlyPrefix says "每小时第"
+// in the language of msgs.
+func (msgs Messages) CronHourlyPrefix() string {
+	return Catalog.Format(msgs.locale, "cronHourlyPrefix", nil)
+}
+
+// CronMinuteSuffix says "分"
+// in the language the app shows.
+func CronMinuteSuffix() string { return In(i18n.Locale()).CronMinuteSuffix() }
+
+// CronMinuteSuffix says "分"
+// in the language of msgs.
+func (msgs Messages) CronMinuteSuffix() string {
+	return Catalog.Format(msgs.locale, "cronMinuteSuffix", nil)
+}
+
+// CronTimeLabel says "执行时间"
+// in the language the app shows.
+func CronTimeLabel() string { return In(i18n.Locale()).CronTimeLabel() }
+
+// CronTimeLabel says "执行时间"
+// in the language of msgs.
+func (msgs Messages) CronTimeLabel() string {
+	return Catalog.Format(msgs.locale, "cronTimeLabel", nil)
+}
+
+// CronWeekdaysLabel says "重复星期"
+// in the language the app shows.
+func CronWeekdaysLabel() string { return In(i18n.Locale()).CronWeekdaysLabel() }
+
+// CronWeekdaysLabel says "重复星期"
+// in the language of msgs.
+func (msgs Messages) CronWeekdaysLabel() string {
+	return Catalog.Format(msgs.locale, "cronWeekdaysLabel", nil)
+}
+
+// CronWeekdayShort says "周{day}"
+// in the language the app shows.
+func CronWeekdayShort(day string) string { return In(i18n.Locale()).CronWeekdayShort(day) }
+
+// CronWeekdayShort says "周{day}"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayShort(day string) string {
+	return Catalog.Format(msgs.locale, "cronWeekdayShort", map[string]any{"day": day})
+}
+
+// CronMonthlyDayLabel says "日期"
+// in the language the app shows.
+func CronMonthlyDayLabel() string { return In(i18n.Locale()).CronMonthlyDayLabel() }
+
+// CronMonthlyDayLabel says "日期"
+// in the language of msgs.
+func (msgs Messages) CronMonthlyDayLabel() string {
+	return Catalog.Format(msgs.locale, "cronMonthlyDayLabel", nil)
+}
+
+// CronDayOfMonth says "{day} 日"
+// in the language the app shows.
+func CronDayOfMonth(day int) string { return In(i18n.Locale()).CronDayOfMonth(day) }
+
+// CronDayOfMonth says "{day} 日"
+// in the language of msgs.
+func (msgs Messages) CronDayOfMonth(day int) string {
+	return Catalog.Format(msgs.locale, "cronDayOfMonth", map[string]any{"day": day})
+}
+
+// CronCustomHint says "支持 5 段（分 时 日 月 周）或 6 段（秒 分 时 日 月 周），按本机时区解释"
+// in the language the app shows.
+func CronCustomHint() string { return In(i18n.Locale()).CronCustomHint() }
+
+// CronCustomHint says "支持 5 段（分 时 日 月 周）或 6 段（秒 分 时 日 月 周），按本机时区解释"
+// in the language of msgs.
+func (msgs Messages) CronCustomHint() string {
+	return Catalog.Format(msgs.locale, "cronCustomHint", nil)
+}
+
+// CronCustomHintDetail says "支持 5 段或 6 段（含秒），按本机时区解释；留空保留原调度"
+// in the language the app shows.
+func CronCustomHintDetail() string { return In(i18n.Locale()).CronCustomHintDetail() }
+
+// CronCustomHintDetail says "支持 5 段或 6 段（含秒），按本机时区解释；留空保留原调度"
+// in the language of msgs.
+func (msgs Messages) CronCustomHintDetail() string {
+	return Catalog.Format(msgs.locale, "cronCustomHintDetail", nil)
+}
+
+// CronIntervalInvalid says "间隔需为 1–59 的整数"
+// in the language the app shows.
+func CronIntervalInvalid() string { return In(i18n.Locale()).CronIntervalInvalid() }
+
+// CronIntervalInvalid says "间隔需为 1–59 的整数"
+// in the language of msgs.
+func (msgs Messages) CronIntervalInvalid() string {
+	return Catalog.Format(msgs.locale, "cronIntervalInvalid", nil)
+}
+
+// CronNextTrigger says "下次触发"
+// in the language the app shows.
+func CronNextTrigger() string { return In(i18n.Locale()).CronNextTrigger() }
+
+// CronNextTrigger says "下次触发"
+// in the language of msgs.
+func (msgs Messages) CronNextTrigger() string {
+	return Catalog.Format(msgs.locale, "cronNextTrigger", nil)
+}
+
+// CronLocalTimezone says "本机时区"
+// in the language the app shows.
+func CronLocalTimezone() string { return In(i18n.Locale()).CronLocalTimezone() }
+
+// CronLocalTimezone says "本机时区"
+// in the language of msgs.
+func (msgs Messages) CronLocalTimezone() string {
+	return Catalog.Format(msgs.locale, "cronLocalTimezone", nil)
+}
+
+// CronKeepOriginal says "留空将保留原调度"
+// in the language the app shows.
+func CronKeepOriginal() string { return In(i18n.Locale()).CronKeepOriginal() }
+
+// CronKeepOriginal says "留空将保留原调度"
+// in the language of msgs.
+func (msgs Messages) CronKeepOriginal() string {
+	return Catalog.Format(msgs.locale, "cronKeepOriginal", nil)
+}
+
+// CronMinuteInvalid says "分钟 {minute} 超出范围 0–59"
+// in the language the app shows.
+func CronMinuteInvalid(minute int) string { return In(i18n.Locale()).CronMinuteInvalid(minute) }
+
+// CronMinuteInvalid says "分钟 {minute} 超出范围 0–59"
+// in the language of msgs.
+func (msgs Messages) CronMinuteInvalid(minute int) string {
+	return Catalog.Format(msgs.locale, "cronMinuteInvalid", map[string]any{"minute": minute})
+}
+
+// CronHourInvalid says "小时 {hour} 超出范围 0–23"
+// in the language the app shows.
+func CronHourInvalid(hour int) string { return In(i18n.Locale()).CronHourInvalid(hour) }
+
+// CronHourInvalid says "小时 {hour} 超出范围 0–23"
+// in the language of msgs.
+func (msgs Messages) CronHourInvalid(hour int) string {
+	return Catalog.Format(msgs.locale, "cronHourInvalid", map[string]any{"hour": hour})
+}
+
+// CronDayInvalid says "每月几号 {day} 超出范围 1–31"
+// in the language the app shows.
+func CronDayInvalid(day int) string { return In(i18n.Locale()).CronDayInvalid(day) }
+
+// CronDayInvalid says "每月几号 {day} 超出范围 1–31"
+// in the language of msgs.
+func (msgs Messages) CronDayInvalid(day int) string {
+	return Catalog.Format(msgs.locale, "cronDayInvalid", map[string]any{"day": day})
+}
+
+// CronWeekdayInvalid says "星期 {weekday} 超出范围 0–6（0 为周日）"
+// in the language the app shows.
+func CronWeekdayInvalid(weekday int) string { return In(i18n.Locale()).CronWeekdayInvalid(weekday) }
+
+// CronWeekdayInvalid says "星期 {weekday} 超出范围 0–6（0 为周日）"
+// in the language of msgs.
+func (msgs Messages) CronWeekdayInvalid(weekday int) string {
+	return Catalog.Format(msgs.locale, "cronWeekdayInvalid", map[string]any{"weekday": weekday})
+}
+
+// CronWeekdaysEmpty says "每周至少需要选择一个星期"
+// in the language the app shows.
+func CronWeekdaysEmpty() string { return In(i18n.Locale()).CronWeekdaysEmpty() }
+
+// CronWeekdaysEmpty says "每周至少需要选择一个星期"
+// in the language of msgs.
+func (msgs Messages) CronWeekdaysEmpty() string {
+	return Catalog.Format(msgs.locale, "cronWeekdaysEmpty", nil)
+}
+
+// CronExprEmpty says "cron 表达式不能为空"
+// in the language the app shows.
+func CronExprEmpty() string { return In(i18n.Locale()).CronExprEmpty() }
+
+// CronExprEmpty says "cron 表达式不能为空"
+// in the language of msgs.
+func (msgs Messages) CronExprEmpty() string {
+	return Catalog.Format(msgs.locale, "cronExprEmpty", nil)
+}
+
+// CronNeverFires says "cron「{expr}」永远不会触发，请检查日期、月份与星期的组合"
+// in the language the app shows.
+func CronNeverFires(expr string) string { return In(i18n.Locale()).CronNeverFires(expr) }
+
+// CronNeverFires says "cron「{expr}」永远不会触发，请检查日期、月份与星期的组合"
+// in the language of msgs.
+func (msgs Messages) CronNeverFires(expr string) string {
+	return Catalog.Format(msgs.locale, "cronNeverFires", map[string]any{"expr": expr})
+}
+
+// CronUnknownKind says "未知的调度规则类型「{kind}」"
+// in the language the app shows.
+func CronUnknownKind(kind string) string { return In(i18n.Locale()).CronUnknownKind(kind) }
+
+// CronUnknownKind says "未知的调度规则类型「{kind}」"
+// in the language of msgs.
+func (msgs Messages) CronUnknownKind(kind string) string {
+	return Catalog.Format(msgs.locale, "cronUnknownKind", map[string]any{"kind": kind})
+}

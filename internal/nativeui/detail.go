@@ -16,10 +16,10 @@ import (
 )
 
 type detailEdit struct {
-	name    string
-	cron    string
-	enabled bool
-	values  map[string]string
+	name     string
+	schedule scheduleEditor
+	enabled  bool
+	values   map[string]string
 }
 
 type detailState struct {
@@ -36,7 +36,20 @@ type detailState struct {
 }
 
 func (s *detailState) adopt(detail service.TaskDetail) {
+	s.load(detail, true)
+}
+
+// load 用最新任务详情更新基准与编辑态。
+// preserveSchedule 为 true 时用于后台每秒刷新：同一任务且原 cron 未变时沿用当前调度编辑态，
+// 避免把刚切到自定义的界面拉回可视化模式；为 false 时用于显式保存后按最新数据彻底重置。
+func (s *detailState) load(detail service.TaskDetail, preserveSchedule bool) {
 	t := detail.Task
+	var schedule scheduleEditor
+	if preserveSchedule && s.edit.schedule.ready && s.base.ID == t.ID && s.base.Cron == t.Cron {
+		schedule = s.edit.schedule
+	} else {
+		schedule = newScheduleEditor(t.Cron)
+	}
 	s.task = t
 	s.runs = detail.Runs
 	values := make(map[string]string, len(t.Params))
@@ -45,20 +58,29 @@ func (s *detailState) adopt(detail service.TaskDetail) {
 	}
 	s.base = service.TaskEdit{ID: t.ID, Name: t.Name, Cron: t.Cron, Values: values}
 	s.baseEnabled = t.Enabled
-	s.reset()
+	s.resetWith(schedule)
 }
 
 func (s *detailState) reset() {
+	s.resetWith(newScheduleEditor(s.base.Cron))
+}
+
+func (s *detailState) resetWith(schedule scheduleEditor) {
 	values := make(map[string]string, len(s.base.Values))
 	for k, v := range s.base.Values {
 		values[k] = v
 	}
-	s.edit = detailEdit{name: s.base.Name, cron: s.base.Cron, enabled: s.baseEnabled, values: values}
+	s.edit = detailEdit{
+		name:     s.base.Name,
+		schedule: schedule,
+		enabled:  s.baseEnabled,
+		values:   values,
+	}
 	s.err = ""
 }
 
 func (s *detailState) dirty() bool {
-	if s.edit.name != s.base.Name || s.edit.cron != s.base.Cron || s.edit.enabled != s.baseEnabled {
+	if s.edit.name != s.base.Name || s.edit.schedule.changedFrom(s.base.Cron, true) || s.edit.enabled != s.baseEnabled {
 		return true
 	}
 	return valuesChanged(s.base.Values, s.edit.values)
@@ -254,11 +276,12 @@ func (a *App) detailSchedule(c *ui.Context, tk *theme.Tokens) {
 		detailField(c, tk, "任务显示名", "只改显示名，任务目录（等于任务 id）不动", func() {
 			field.Input(c, &d.edit.name, field.InputProps{Size: theme.Middle})
 		})
-		detailField(c, tk, "Cron 表达式 (秒 分 时 日 月 周)",
-			"6 段：秒 分 时 日 月 周（按本机时区）；5 段等价于秒位补 0；留空 = 使用任务声明值", func() {
-				in := field.Input(c, &d.edit.cron, field.InputProps{Size: theme.Middle})
-				in.Font("monospace")
-			})
+		d.edit.schedule.view(c, tk, scheduleEditorProps{
+			key:          "detail-schedule",
+			allowEmpty:   true,
+			fallbackCron: d.base.Cron,
+			now:          a.now,
+		})
 	})
 }
 
@@ -333,14 +356,19 @@ func (a *App) detailParams(c *ui.Context, tk *theme.Tokens) {
 func (a *App) detailFooter(c *ui.Context, tk *theme.Tokens) {
 	d := &a.detail
 	dirty := d.dirty()
+	schedErr := d.edit.schedule.validateErr(true)
 	foot := ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(8, 0, 0, 0)
 	foot.Children(func() {
-		hint := d.err
+		errMsg := d.err
+		if errMsg == "" {
+			errMsg = schedErr
+		}
+		hint := errMsg
 		if hint == "" && dirty {
 			hint = "有未保存的更改"
 		}
 		text := ui.Text(c, hint).FontSize(12).SingleLine().Grow(1)
-		if d.err != "" {
+		if errMsg != "" {
 			text.TextColor(tk.Error)
 		} else {
 			text.TextColor(tk.TextDescription)
@@ -350,17 +378,28 @@ func (a *App) detailFooter(c *ui.Context, tk *theme.Tokens) {
 				d.reset()
 			}
 		}
+		canSave := dirty && schedErr == ""
 		save := action.Button(c, "保存配置", action.ButtonProps{Variant: action.Primary, Size: theme.Small})
-		save.Disabled(!dirty)
-		if save.Clicked() && dirty {
+		save.Disabled(!canSave)
+		if save.Clicked() && canSave {
 			a.saveDetail()
 		}
 	})
 }
 
 func (a *App) saveDetail() {
-	a.writeGen++
 	d := &a.detail
+	// 与页脚 canSave 互补的二次守卫，防止绕过按钮或状态在帧间变化时写入非法 cron。
+	cronExpr, validCron := d.edit.schedule.cronForSave(true)
+	if !validCron {
+		d.err = d.edit.schedule.validateErr(true)
+		return
+	}
+	// 调度相对原值未变化时向 SaveTask 传空串，保留 task.json 原 cron 文本（避免把如 "0 9 * * 1-5" 规范化写回）。
+	if !d.edit.schedule.changedFrom(d.base.Cron, true) {
+		cronExpr = ""
+	}
+	a.writeGen++
 	name := d.edit.name
 	if name == "" {
 		name = d.task.Name
@@ -368,7 +407,7 @@ func (a *App) saveDetail() {
 	edit := service.TaskEdit{
 		ID:   d.id,
 		Name: name,
-		Cron: d.edit.cron,
+		Cron: cronExpr,
 	}
 	if d.edit.enabled != d.baseEnabled {
 		enabled := d.edit.enabled
@@ -388,7 +427,8 @@ func (a *App) saveDetail() {
 		return
 	}
 	if a.detail.id == id {
-		a.detail.adopt(detail)
+		// 显式保存后按最新任务数据彻底重置编辑态，不沿用保存前的调度编辑模式（如自定义留空后恢复回填态）。
+		a.detail.load(detail, false)
 	}
 	a.refreshTasks()
 	a.toastSuccess("已保存", "")

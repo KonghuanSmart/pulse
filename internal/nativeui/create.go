@@ -16,22 +16,25 @@ import (
 const newTaskCronDefault = "0 9 * * *"
 
 type createState struct {
-	open bool
-	name string
-	cron string
-	err  string
-	busy bool
+	open     bool
+	name     string
+	schedule scheduleEditor
+	err      string
+	busy     bool
 }
 
 func (a *App) openCreate() {
-	a.create = createState{open: true, cron: newTaskCronDefault}
+	a.create = createState{
+		open:     true,
+		schedule: newScheduleEditor(newTaskCronDefault),
+	}
 }
 
 func (a *App) modalCreate(c *ui.Context, tk *theme.Tokens) {
 	s := &a.create
 	feedback.Modal(c, &s.open, feedback.ModalProps{
 		Title:    "新建任务",
-		Width:    520,
+		Width:    560,
 		NoFooter: true,
 	}, func() {
 		ui.Column(c).Gap(14).Children(func() {
@@ -41,16 +44,14 @@ func (a *App) modalCreate(c *ui.Context, tk *theme.Tokens) {
 						Placeholder: "例如 每日签到",
 					}).AutoFocus()
 				})
-			detailField(c, tk, "Cron 表达式 (秒 分 时 日 月 周)",
-				"6 段：秒 分 时 日 月 周（按本机时区）；5 段等价于秒位补 0", func() {
-					in := field.Input(c, &s.cron, field.InputProps{
-						Placeholder: newTaskCronDefault,
-					})
-					in.Font("monospace")
-				})
+			s.schedule.view(c, tk, scheduleEditorProps{
+				key: "create-schedule",
+				now: a.now,
+			})
 			if s.err != "" {
 				feedback.Alert(c, s.err, feedback.AlertProps{Type: feedback.Error})
 			}
+			_, validCron := s.schedule.cronForSave(false)
 			foot := ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(8, 0, 0, 0)
 			foot.Children(func() {
 				ui.Box(c).Grow(1)
@@ -64,7 +65,7 @@ func (a *App) modalCreate(c *ui.Context, tk *theme.Tokens) {
 					label = "创建中…"
 				}
 				ok := action.Button(c, label, action.ButtonProps{Variant: action.Primary, Size: theme.Small})
-				ok.Disabled(s.busy || strings.TrimSpace(s.name) == "" || strings.TrimSpace(s.cron) == "")
+				ok.Disabled(s.busy || strings.TrimSpace(s.name) == "" || !validCron)
 				if ok.Clicked() {
 					a.confirmCreate()
 				}
@@ -75,15 +76,16 @@ func (a *App) modalCreate(c *ui.Context, tk *theme.Tokens) {
 
 func (a *App) confirmCreate() {
 	s := &a.create
-	if s.busy || strings.TrimSpace(s.name) == "" || strings.TrimSpace(s.cron) == "" {
+	cronExpr, validCron := s.schedule.cronForSave(false)
+	if s.busy || strings.TrimSpace(s.name) == "" || !validCron {
 		return
 	}
-	name, cron := s.name, s.cron
+	name := s.name
 	s.busy = true
 	s.err = ""
 	a.invalidate()
 	go func() {
-		detail, err := a.pulse.CreateTask(name, cron)
+		detail, err := a.pulse.CreateTask(name, cronExpr)
 		mygo.RunOnMain(func() {
 			a.create.busy = false
 			if err != nil {
