@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
 
 	"pulse/internal/clock"
@@ -38,6 +39,9 @@ func main() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
+
+	// 更新窗口用原生 UI 绘制：面板本身没有 WebView，不能装 web 版的 updater.Plugin。
+	mygo.Use(native.Plugin)
 
 	mygo.App.OnSecondInstance(func([]string, string) {
 		if mainWindow == nil {

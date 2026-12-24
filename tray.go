@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 
 	"pulse/internal/service"
 )
@@ -91,6 +92,7 @@ func startTray(ctx context.Context, core *service.Core, openPage func(string)) *
 		mygo.Separator(),
 		t.autostartItem,
 		{Label: "打开数据目录", Click: t.openDataDir},
+		updater.MenuItem(),
 		{Label: "退出", Click: t.quit},
 	})
 

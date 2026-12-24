@@ -16,7 +16,8 @@
     <a href="#任务与脚本">任务与脚本</a> ·
     <a href="#数据目录">数据目录</a> ·
     <a href="#文档">文档</a> ·
-    <a href="#从源码构建">从源码构建</a>
+    <a href="#从源码构建">从源码构建</a> ·
+    <a href="#发版流程">发版流程</a>
   </p>
 </div>
 
@@ -87,12 +88,13 @@ Pulse 是一个 Windows 桌面定时任务面板：任务由内嵌 Lua 脚本承
 ## 文档
 
 - [docs/lua-api.md](docs/lua-api.md)：`task.json` 字段、cron 语法、`pulse.*` API 全表、`-- @setup` 两阶段生命周期与运行模型。
+- [CHANGELOG.md](CHANGELOG.md)：版本更新日志，新版本更新窗口里的更新说明取自对应 `## <version>` 段落。
 - [skills/pulse-script-author/SKILL.md](skills/pulse-script-author/SKILL.md)：给 AI Agent 用的 Pulse 脚本编写技能包，可整个目录复制到你的 agent skills 目录。
 - [examples/lua](examples/lua)：可直接运行的 Lua 示例脚本。
 
 ## 从源码构建
 
-需要 Windows 与 Go 1.27+（`mygo` 通过 `go.mod` 的 tool 依赖提供）。
+需要 Go 1.27+（`mygo` 通过 `go.mod` 的 tool 依赖提供），Windows 与其他系统（如 CI 里的 `ubuntu-latest`）都能构建同一个 Windows 安装包。区别在 NSIS：Windows 上 `mygo build` 会自动下载 NSIS，其他系统要自己装好 NSIS（如 `sudo apt-get install -y nsis`）并让 `makensis` 在 `PATH` 里；找不到时只警告并跳过安装包，仍然产出 `pulse.exe`。
 
 ```sh
 go tool mygo build -platform windows/amd64
@@ -107,6 +109,23 @@ go build ./...
 go vet ./...
 go test ./internal/...
 ```
+
+## 发版流程
+
+1. 修改 `mygo.json` 的 `version`（并在 [CHANGELOG.md](CHANGELOG.md) 加上对应 `## <version>` 段落，它会成为更新窗口里的更新说明）。
+2. 提交改动。
+3. 打并推送 tag：
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+4. GitHub Actions（[.github/workflows/release.yml](.github/workflows/release.yml)）自动在 `ubuntu-latest` 上构建 `windows/amd64` 安装包与更新清单，上传到同名 Release 并发布，已安装的 Pulse 随后会检查到新版本。tag 与 `mygo.json` 的 `version` 不一致时工作流会失败，不产出任何产物。
+
+版本号带预发布标识时（如 `0.2.0-beta.1`，tag `v0.2.0-beta.1`），创建的草稿与发布的 Release 都会标记为 pre-release，已安装的正式版应用不会自动升级到它。
+
+更新签名私钥不入库：它保存在本机，并作为仓库 secret `MYGO_UPDATER_PRIVATE_KEY` 提供给工作流。
 
 ## 许可证
 

@@ -3,5 +3,9 @@
   "identifier": "com.example.pulse",
   "version": "0.1.0",
   "out": "build",
-  "i18n": { "dir": "locales", "source": "zh-Hans" }
+  "i18n": { "dir": "locales", "source": "zh-Hans" },
+  "updates": {
+    "publicKey": "pPa4Mfmb+lHj8rPkBm+/ds9885jb9iSO4nxwsAtX4fE=",
+    "github": "KonghuanSmart/pulse"
+  }
 }
