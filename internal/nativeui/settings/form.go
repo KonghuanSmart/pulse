@@ -1,13 +1,18 @@
 package settings
 
 import (
+	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/choice"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+
+	"pulse/internal/service"
 )
 
 func (p *Page) header(c *ui.Context, tk *theme.Tokens) {
@@ -42,6 +47,176 @@ func (p *Page) clockCard(c *ui.Context, tk *theme.Tokens, f faults) {
 		p.intervalField(c, tk)
 		p.serversField(c, tk, f.servers)
 	})
+}
+
+func (p *Page) notifyCard(c *ui.Context, tk *theme.Tokens, f faults) {
+	card := layout.Block(c, layout.BlockProps{Variant: layout.BlockOutlined})
+	card.Padding(22, 24).Gap(18)
+	card.Children(func() {
+		sectionHead(c, tk, "QQ 通知（OneBot HTTP）")
+		p.notifyEnableField(c, tk)
+		p.notifyIntervalField(c, tk, f.notifyInterval)
+		p.notifyURLField(c, tk, f.notifyURL)
+		p.notifyTokenField(c, tk)
+		p.notifyTargetsField(c, tk, f.notifyTargets)
+		p.notifyStatus(c, tk)
+	})
+}
+
+func (p *Page) notifyEnableField(c *ui.Context, tk *theme.Tokens) {
+	ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
+		ui.Column(c).Gap(4).Children(func() {
+			fieldLabel(c, tk, "启用 QQ 通知", "")
+			fieldDesc(c, tk, "只统计任务详情里开启「推送运行摘要」的任务的正式运行（配置阶段不计入），按批量间隔汇总发送")
+		})
+		on := p.notifyEnabled
+		sw := choice.Switch(c, &on, choice.SwitchProps{})
+		if on != p.notifyEnabled {
+			p.notifyEnabled = on
+		}
+		label := "已关闭"
+		if p.notifyEnabled {
+			label = "已开启"
+		}
+		sw.Label(label)
+	})
+}
+
+func (p *Page) notifyIntervalField(c *ui.Context, tk *theme.Tokens, fault string) {
+	ui.Column(c).Gap(6).Children(func() {
+		fieldLabel(c, tk, "批量间隔", "(秒)")
+		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Width(110).Children(func() {
+				field.Input(c, &p.notifyInterval, field.InputProps{Invalid: fault != ""})
+			})
+			ui.Text(c, "秒").FontSize(13).TextColor(tk.TextDescription).SingleLine()
+		})
+		fieldDesc(c, tk, fmt.Sprintf("默认 %d 秒；允许 %d–%d 秒，到点把这一批运行汇总成一条消息发送",
+			service.DefaultNotifyIntervalSec, service.MinNotifyIntervalSec, service.MaxNotifyIntervalSec))
+		fieldErr(c, tk, fault)
+	})
+}
+
+func (p *Page) notifyURLField(c *ui.Context, tk *theme.Tokens, fault string) {
+	ui.Column(c).Gap(6).Children(func() {
+		fieldLabel(c, tk, "OneBot HTTP 地址", "")
+		in := field.Input(c, &p.notifyURL, field.InputProps{Invalid: fault != ""})
+		in.Font("monospace")
+		fieldDesc(c, tk, "每个启用目标单独发送；网络或接口失败只记录结果，不重试")
+		fieldErr(c, tk, fault)
+	})
+}
+
+func (p *Page) notifyTokenField(c *ui.Context, tk *theme.Tokens) {
+	ui.Column(c).Gap(6).Children(func() {
+		fieldLabel(c, tk, "访问令牌", "(可选，Bearer)")
+		placeholder := "未设置；OneBot 开启鉴权时填写"
+		switch {
+		case p.notifyTokenClear:
+			placeholder = "保存后将清除已保存的访问令牌"
+		case p.view.NotifyTokenSet:
+			placeholder = "已保存（不回显）；留空保持不变，输入新值覆盖"
+		}
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			growField(c, func() {
+				in := field.Input(c, &p.notifyToken, field.InputProps{Placeholder: placeholder})
+				in.Font("monospace")
+				in.Password()
+			})
+			if p.view.NotifyTokenSet {
+				if p.notifyTokenClear {
+					if b := action.Button(c, "撤销清除", action.ButtonProps{Size: theme.Small}); b.Clicked() {
+						p.notifyTokenClear = false
+					}
+				} else if b := action.Button(c, "清除令牌", action.ButtonProps{Size: theme.Small}); b.Clicked() {
+					p.notifyTokenClear = true
+					p.notifyToken = ""
+				}
+			}
+		})
+		fieldDesc(c, tk, "访问令牌加密保存，界面不回显，留空保持不变")
+		if p.view.NotifyTokenErr != "" {
+			fieldErr(c, tk, p.view.NotifyTokenErr)
+		}
+	})
+}
+
+func (p *Page) notifyTargetsField(c *ui.Context, tk *theme.Tokens, fault string) {
+	removed := -1
+	added := false
+	ui.Column(c).Gap(8).Children(func() {
+		fieldLabel(c, tk, "推送目标", "(可添加多个群聊或私聊)")
+		if len(p.notifyTargets) == 0 {
+			fieldDesc(c, tk, "尚未添加目标")
+		}
+		for i := range p.notifyTargets {
+			index := i
+			target := &p.notifyTargets[index]
+			if target.Type != service.NotifyTargetGroup && target.Type != service.NotifyTargetPrivate {
+				target.Type = service.NotifyTargetGroup
+			}
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				typ := target.Type
+				field.Select(c, &typ, field.SelectProps{
+					Options: []field.SelectOption{
+						{Value: service.NotifyTargetGroup, Label: "群聊"},
+						{Value: service.NotifyTargetPrivate, Label: "私聊"},
+					},
+					Size: theme.Small,
+				})
+				target.Type = typ
+				growField(c, func() {
+					placeholder := "群号"
+					if target.Type == service.NotifyTargetPrivate {
+						placeholder = "QQ 号"
+					}
+					in := field.Input(c, &target.ID, field.InputProps{Placeholder: placeholder})
+					in.Font("monospace")
+				})
+				on := target.Enabled
+				sw := choice.Switch(c, &on, choice.SwitchProps{Size: theme.Small})
+				if on != target.Enabled {
+					target.Enabled = on
+				}
+				state := "停用"
+				if target.Enabled {
+					state = "启用"
+				}
+				sw.Label(state)
+				if b := action.Button(c, "移除", action.ButtonProps{Size: theme.Small}); b.Clicked() {
+					removed = index
+				}
+			})
+		}
+		if b := action.Button(c, "+ 添加目标", action.ButtonProps{Size: theme.Small}); b.Clicked() {
+			added = true
+		}
+		fieldErr(c, tk, fault)
+	})
+	if removed >= 0 && removed < len(p.notifyTargets) {
+		p.notifyTargets = append(p.notifyTargets[:removed], p.notifyTargets[removed+1:]...)
+	}
+	if added {
+		p.notifyTargets = append(p.notifyTargets, service.NotifyTarget{Type: service.NotifyTargetGroup, Enabled: true})
+	}
+}
+
+func (p *Page) notifyStatus(c *ui.Context, tk *theme.Tokens) {
+	last := p.view.NotifyLast
+	if last == nil {
+		return
+	}
+	label := "最近推送 " + time.UnixMilli(last.AtMs).Local().Format("01-02 15:04:05") + "：" + last.Summary
+	color := tk.TextDescription
+	if !last.OK {
+		color = tk.Error
+	}
+	ui.Text(c, label).FontSize(12).TextColor(color)
+}
+
+func growField(c *ui.Context, build func()) {
+	box := ui.Box(c).Grow(1).Basis(0).AlignItems(ui.Stretch)
+	box.Children(build)
 }
 
 func (p *Page) scanDirField(c *ui.Context, tk *theme.Tokens, fault string) {

@@ -16,10 +16,11 @@ import (
 )
 
 type detailEdit struct {
-	name     string
-	schedule scheduleEditor
-	enabled  bool
-	values   map[string]string
+	name          string
+	schedule      scheduleEditor
+	enabled       bool
+	notifySummary bool
+	values        map[string]string
 }
 
 type detailState struct {
@@ -28,6 +29,7 @@ type detailState struct {
 	task        service.TaskRow
 	base        service.TaskEdit
 	baseEnabled bool
+	baseNotify  bool
 	edit        detailEdit
 	runs        []service.RunRow
 	tab         int
@@ -58,6 +60,7 @@ func (s *detailState) load(detail service.TaskDetail, preserveSchedule bool) {
 	}
 	s.base = service.TaskEdit{ID: t.ID, Name: t.Name, Cron: t.Cron, Values: values}
 	s.baseEnabled = t.Enabled
+	s.baseNotify = t.NotifySummary
 	s.resetWith(schedule)
 }
 
@@ -71,16 +74,17 @@ func (s *detailState) resetWith(schedule scheduleEditor) {
 		values[k] = v
 	}
 	s.edit = detailEdit{
-		name:     s.base.Name,
-		schedule: schedule,
-		enabled:  s.baseEnabled,
-		values:   values,
+		name:          s.base.Name,
+		schedule:      schedule,
+		enabled:       s.baseEnabled,
+		notifySummary: s.baseNotify,
+		values:        values,
 	}
 	s.err = ""
 }
 
 func (s *detailState) dirty() bool {
-	if s.edit.name != s.base.Name || s.edit.schedule.changedFrom(s.base.Cron, true) || s.edit.enabled != s.baseEnabled {
+	if s.edit.name != s.base.Name || s.edit.schedule.changedFrom(s.base.Cron, true) || s.edit.enabled != s.baseEnabled || s.edit.notifySummary != s.baseNotify {
 		return true
 	}
 	return valuesChanged(s.base.Values, s.edit.values)
@@ -193,6 +197,19 @@ func (a *App) detailOverview(c *ui.Context, tk *theme.Tokens) {
 				}
 				sw.Label(toggleLabel(d.edit.enabled))
 			})
+		})
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "推送运行摘要").FontSize(13).TextColor(tk.TextSecondary).SingleLine()
+			on := d.edit.notifySummary
+			sw := choice.Switch(c, &on, choice.SwitchProps{Size: theme.Small})
+			if on != d.edit.notifySummary {
+				d.edit.notifySummary = on
+			}
+			label := "未开启"
+			if d.edit.notifySummary {
+				label = "已开启"
+			}
+			sw.Label(label)
 		})
 		if t.Unavailable != "" {
 			feedback.Alert(c, t.Unavailable, feedback.AlertProps{Type: feedback.Error})
@@ -412,6 +429,10 @@ func (a *App) saveDetail() {
 	if d.edit.enabled != d.baseEnabled {
 		enabled := d.edit.enabled
 		edit.Enabled = &enabled
+	}
+	if d.edit.notifySummary != d.baseNotify {
+		notifySummary := d.edit.notifySummary
+		edit.NotifySummary = &notifySummary
 	}
 	if valuesChanged(d.base.Values, d.edit.values) {
 		edit.Values = copyValues(d.edit.values)

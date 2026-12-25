@@ -145,10 +145,14 @@ func (a *App) saveServers() {
 	s := &a.servers
 	view := a.pulse.GetSettings()
 	input := service.SettingsInput{
-		ScanDir:          view.ScanDir,
-		RetentionDays:    view.RetentionDays,
-		CalibrateMinutes: view.CalibrateMinutes,
-		Servers:          append([]string(nil), s.draft...),
+		ScanDir:           view.ScanDir,
+		RetentionDays:     view.RetentionDays,
+		CalibrateMinutes:  view.CalibrateMinutes,
+		Servers:           append([]string(nil), s.draft...),
+		NotifyEnabled:     view.NotifyEnabled,
+		NotifyIntervalSec: view.NotifyIntervalSec,
+		NotifyOneBotURL:   view.NotifyOneBotURL,
+		NotifyTargets:     append([]service.NotifyTarget(nil), view.NotifyTargets...),
 	}
 	if err := a.pulse.SaveSettings(input); err != nil {
 		s.err = err.Error()

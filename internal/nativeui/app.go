@@ -246,6 +246,11 @@ func (a *App) sync() {
 				a.adoptDetail(detailID, detail, detailErr)
 				changed = true
 			}
+			if a.page == pageSettings {
+				if a.settingsPage.Sync() {
+					changed = true
+				}
+			}
 			// 数据真的变了才补排一帧，让调度触发、运行结束这类非本地操作
 			// 立刻显示；没有变化时空闲仍是每秒一帧。
 			if changed {

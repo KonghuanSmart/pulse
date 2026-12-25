@@ -204,6 +204,7 @@ type Core struct {
 
 	syncing  atomic.Bool
 	syncWake chan struct{}
+	notify   *notifier
 }
 
 func New(opts Options) (*Core, error) {
@@ -226,6 +227,7 @@ func New(opts Options) (*Core, error) {
 		syncWake: make(chan struct{}, 1),
 	}
 	c.sampler.SetOnChange(c.emitClock)
+	c.notify = newNotifier(c)
 	return c, nil
 }
 
@@ -238,6 +240,9 @@ func (c *Core) Start(ctx context.Context) {
 	c.setTasks(c.Tasks())
 	go c.syncWorker(ctx)
 	go c.watch(ctx)
+	if c.notify != nil {
+		go c.notify.run(ctx)
+	}
 }
 
 // Fire 执行一次调度触发的运行，并把实时输出推给前端。
@@ -254,7 +259,8 @@ func (c *Core) Fire(ctx context.Context, req runner.FireRequest) {
 func (c *Core) execute(ctx context.Context, run *ActiveRun, req runner.FireRequest) {
 	req.OnLine = run.onLine
 	req.OnInput = run.onInput
-	c.dispatch.Fire(ctx, req)
+	rec := c.dispatch.Fire(ctx, req)
+	c.observeRunRecord(rec)
 	c.endRun(run.RunID)
 }
 
@@ -725,6 +731,7 @@ func (c *Core) ApplySettings(mutate func(cfg *Settings)) error {
 	cfg := c.cfg
 	c.mu.Unlock()
 
+	oldCfg := cfg
 	mutate(&cfg)
 	cfg = cfg.normalized(dir)
 	if err := cfg.Save(dir); err != nil {
@@ -739,6 +746,14 @@ func (c *Core) ApplySettings(mutate func(cfg *Settings)) error {
 	c.sampler.SetServers(cfg.NTPServers)
 	c.sampler.SetInterval(cfg.Interval())
 	c.cfgErr = ""
+	if c.notify != nil {
+		if oldCfg.NotifyEnabled && !cfg.NotifyEnabled {
+			c.notify.clearBatch()
+		}
+		if notifySettingsChanged(oldCfg, cfg) {
+			c.notify.settingsChanged()
+		}
+	}
 	c.emitSettings()
 	c.emitClock()
 	return nil
@@ -794,6 +809,9 @@ func (c *Core) SaveTask(edit TaskEdit) error {
 		if edit.Enabled != nil {
 			enabled := *edit.Enabled
 			file.Enabled = &enabled
+		}
+		if edit.NotifySummary != nil {
+			file.NotifySummary = *edit.NotifySummary
 		}
 		return nil
 	}); err != nil {

@@ -135,6 +135,7 @@ func (s *Store) scanTaskDir(dir, dirName string, taken func(string) bool) Task {
 	t.HasSetup = luaexec.ScriptHasSetup(entry)
 	t.Spec = file.Spec
 	t.Enabled = file.EnabledValue()
+	t.NotifySummary = file.NotifySummary
 	t.Values = file.Values
 	if t.Values == nil {
 		t.Values = map[string]string{}

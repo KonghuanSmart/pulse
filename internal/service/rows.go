@@ -47,20 +47,21 @@ type TaskRow struct {
 	// ScriptPath 是共用脚本的路径，脚本库不在扫描目录里，界面只能从这里拿到它。
 	ScriptPath string `json:"scriptPath"`
 	// HasSetup 表示脚本头部声明了 -- @setup，任务支持配置阶段。
-	HasSetup     bool       `json:"hasSetup"`
-	Cron         string     `json:"cron"`
-	Enabled      bool       `json:"enabled"`
-	Running      bool       `json:"running"`
-	Next         string     `json:"next"`
-	NextAtMs     int64      `json:"nextAtMs"`
-	CountdownSec int        `json:"countdownSec"`
-	Status       Status     `json:"status"`
-	StatusText   string     `json:"statusText"`
-	SkewMs       *float64   `json:"skewMs"`
-	Duration     string     `json:"duration"`
-	Unavailable  string     `json:"unavailable"`
-	Path         string     `json:"path"`
-	Params       []ParamRow `json:"params"`
+	HasSetup      bool       `json:"hasSetup"`
+	Cron          string     `json:"cron"`
+	Enabled       bool       `json:"enabled"`
+	NotifySummary bool       `json:"notifySummary"`
+	Running       bool       `json:"running"`
+	Next          string     `json:"next"`
+	NextAtMs      int64      `json:"nextAtMs"`
+	CountdownSec  int        `json:"countdownSec"`
+	Status        Status     `json:"status"`
+	StatusText    string     `json:"statusText"`
+	SkewMs        *float64   `json:"skewMs"`
+	Duration      string     `json:"duration"`
+	Unavailable   string     `json:"unavailable"`
+	Path          string     `json:"path"`
+	Params        []ParamRow `json:"params"`
 }
 
 type TaskList struct {
@@ -78,11 +79,12 @@ type TaskDetail struct {
 }
 
 type TaskEdit struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Cron    string            `json:"cron"`
-	Values  map[string]string `json:"values"`
-	Enabled *bool             `json:"enabled,omitempty"`
+	ID            string            `json:"id"`
+	Name          string            `json:"name"`
+	Cron          string            `json:"cron"`
+	Values        map[string]string `json:"values"`
+	Enabled       *bool             `json:"enabled,omitempty"`
+	NotifySummary *bool             `json:"notifySummary,omitempty"`
 }
 
 // RunQRRow 是运行中二维码的界面数据：Status 取 pending / scanned / confirmed / expired，
@@ -315,21 +317,22 @@ func paramRows(tk task.Task) []ParamRow {
 // taskRow 把任务表里的任务与它的最近一次运行整理成任务表的一行。
 func (c *Core) taskRow(tk task.Task, last map[string]runner.RunRecord, running map[string]bool, now time.Time) TaskRow {
 	row := TaskRow{
-		ID:          tk.ID,
-		Name:        tk.Name(),
-		Script:      tk.Script,
-		ScriptPath:  tk.Path,
-		HasSetup:    tk.HasSetup,
-		Cron:        tk.Cron(),
-		Enabled:     tk.Enabled,
-		Running:     running[tk.ID],
-		Next:        "—",
-		Status:      StatusNone,
-		StatusText:  "未运行",
-		Duration:    "—",
-		Unavailable: tk.Unavailable,
-		Path:        tk.Dir,
-		Params:      paramRows(tk),
+		ID:            tk.ID,
+		Name:          tk.Name(),
+		Script:        tk.Script,
+		ScriptPath:    tk.Path,
+		HasSetup:      tk.HasSetup,
+		Cron:          tk.Cron(),
+		Enabled:       tk.Enabled,
+		NotifySummary: tk.NotifySummary,
+		Running:       running[tk.ID],
+		Next:          "—",
+		Status:        StatusNone,
+		StatusText:    "未运行",
+		Duration:      "—",
+		Unavailable:   tk.Unavailable,
+		Path:          tk.Dir,
+		Params:        paramRows(tk),
 	}
 
 	if tk.Enabled && tk.Unavailable == "" && !c.Paused() {

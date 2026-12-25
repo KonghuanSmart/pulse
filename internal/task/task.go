@@ -133,6 +133,8 @@ type Task struct {
 	Spec     Spec
 	// Enabled 是任务是否参与调度。
 	Enabled bool
+	// NotifySummary 表示这个任务的正式运行是否计入 QQ 通知批量摘要。
+	NotifySummary bool
 	// Values 是用户在界面上填写的参数值，缺失时用 Spec 里的 default。
 	Values map[string]string
 	// Unavailable 非空表示任务当前不可用，内容为原因。

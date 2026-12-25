@@ -28,8 +28,10 @@ type File struct {
 	Script string `json:"script,omitempty"`
 	Spec
 	// Enabled 缺失时视为启用，避免手写 task.json 时忘写字段导致任务静默不跑。
-	Enabled *bool             `json:"enabled,omitempty"`
-	Values  map[string]string `json:"values,omitempty"`
+	Enabled *bool `json:"enabled,omitempty"`
+	// NotifySummary 表示是否把该任务的正式运行汇总进 QQ 通知；缺失时视为关闭。
+	NotifySummary bool              `json:"notify_summary,omitempty"`
+	Values        map[string]string `json:"values,omitempty"`
 }
 
 // EnabledValue 返回任务是否启用，未声明时按启用处理。

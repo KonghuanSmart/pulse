@@ -82,6 +82,29 @@ func sealSecret(key []byte, plaintext []byte) (string, error) {
 	return base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, plaintext, nil)), nil
 }
 
+// SealWithMasterKey 用数据目录的主密钥加密明文，返回 base64(nonce|密文|tag)。
+// 与 pulse.secret 使用同一把 app.key，供面板自身的敏感配置复用。
+func SealWithMasterKey(dataDir string, plaintext []byte) (string, error) {
+	secretMu.Lock()
+	defer secretMu.Unlock()
+	key, err := masterKey(dataDir)
+	if err != nil {
+		return "", err
+	}
+	return sealSecret(key, plaintext)
+}
+
+// OpenWithMasterKey 用数据目录的主密钥解开 SealWithMasterKey 的产物。
+func OpenWithMasterKey(dataDir, encoded string) (string, error) {
+	secretMu.Lock()
+	defer secretMu.Unlock()
+	key, err := masterKey(dataDir)
+	if err != nil {
+		return "", err
+	}
+	return openSecret(key, encoded)
+}
+
 // openSecret 解出明文；密钥换了或文件内容被改动都会失败。
 func openSecret(key []byte, encoded string) (string, error) {
 	gcm, err := secretGCM(key)

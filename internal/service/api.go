@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 
+	"pulse/internal/luaexec"
 	"pulse/internal/runner"
 )
 
@@ -189,18 +190,27 @@ func (p *Pulse) GetSettings() SettingsView {
 	cfg := p.core.Settings()
 	defaults := DefaultSettings(p.core.store.Dir())
 	return SettingsView{
-		ScanDir:          cfg.ScanDir,
-		RetentionDays:    cfg.LogRetentionDays,
-		CalibrateMinutes: cfg.CalibrateMinutes,
-		Servers:          append([]string(nil), cfg.NTPServers...),
-		IntervalChoices:  append([]int(nil), CalibrateChoices...),
-		RetentionChoices: append([]int(nil), RetentionChoices...),
-		ConfigError:      p.core.ConfigError(),
+		ScanDir:           cfg.ScanDir,
+		RetentionDays:     cfg.LogRetentionDays,
+		CalibrateMinutes:  cfg.CalibrateMinutes,
+		Servers:           append([]string(nil), cfg.NTPServers...),
+		IntervalChoices:   append([]int(nil), CalibrateChoices...),
+		RetentionChoices:  append([]int(nil), RetentionChoices...),
+		ConfigError:       p.core.ConfigError(),
+		NotifyEnabled:     cfg.NotifyEnabled,
+		NotifyIntervalSec: cfg.notifyIntervalSec(),
+		NotifyOneBotURL:   cfg.notifyURL(),
+		NotifyTokenSet:    cfg.NotifyTokenEnc != "",
+		NotifyTokenErr:    cfg.NotifyTokenErr,
+		NotifyTargets:     append([]NotifyTarget(nil), cfg.NotifyTargets...),
+		NotifyLast:        p.core.notifyResult(),
 		Defaults: SettingsInput{
-			ScanDir:          defaults.ScanDir,
-			RetentionDays:    defaults.LogRetentionDays,
-			CalibrateMinutes: defaults.CalibrateMinutes,
-			Servers:          append([]string(nil), defaults.NTPServers...),
+			ScanDir:           defaults.ScanDir,
+			RetentionDays:     defaults.LogRetentionDays,
+			CalibrateMinutes:  defaults.CalibrateMinutes,
+			Servers:           append([]string(nil), defaults.NTPServers...),
+			NotifyIntervalSec: defaults.NotifyIntervalSec,
+			NotifyOneBotURL:   defaults.NotifyOneBotURL,
 		},
 	}
 }
@@ -218,11 +228,47 @@ func (p *Pulse) SaveSettings(in SettingsInput) error {
 	if err := EnsureScanDir(dir); err != nil {
 		return err
 	}
+	if err := ValidateNotifyIntervalSec(in.NotifyIntervalSec); err != nil {
+		return err
+	}
+	oneBotURL, err := ValidateNotifyURL(in.NotifyOneBotURL)
+	if err != nil {
+		return err
+	}
+	targets, err := ValidateNotifyTargets(in.NotifyTargets)
+	if err != nil {
+		return err
+	}
+	token := strings.TrimSpace(in.NotifyToken)
+	if err := ValidateNotifyToken(token); err != nil {
+		return err
+	}
+	sealedToken := ""
+	if !in.NotifyTokenClear && token != "" {
+		sealedToken, err = luaexec.SealWithMasterKey(p.core.store.Dir(), []byte(token))
+		if err != nil {
+			return fmt.Errorf("保存 QQ 通知访问令牌失败: %w", err)
+		}
+	}
 	return p.core.ApplySettings(func(cfg *Settings) {
 		cfg.ScanDir = dir
 		cfg.LogRetentionDays = in.RetentionDays
 		cfg.CalibrateMinutes = in.CalibrateMinutes
 		cfg.NTPServers = servers
+		cfg.NotifyEnabled = in.NotifyEnabled
+		cfg.NotifyIntervalSec = in.NotifyIntervalSec
+		cfg.NotifyOneBotURL = oneBotURL
+		cfg.NotifyTargets = targets
+		switch {
+		case in.NotifyTokenClear:
+			cfg.NotifyTokenEnc = ""
+			cfg.NotifyToken = ""
+			cfg.NotifyTokenErr = ""
+		case token != "":
+			cfg.NotifyTokenEnc = sealedToken
+			cfg.NotifyToken = token
+			cfg.NotifyTokenErr = ""
+		}
 	})
 }
 
@@ -270,21 +316,34 @@ type ClockState struct {
 }
 
 type SettingsView struct {
-	ScanDir          string        `json:"scanDir"`
-	RetentionDays    int           `json:"retentionDays"`
-	CalibrateMinutes int           `json:"calibrateMinutes"`
-	Servers          []string      `json:"servers"`
-	IntervalChoices  []int         `json:"intervalChoices"`
-	RetentionChoices []int         `json:"retentionChoices"`
-	ConfigError      string        `json:"configError,omitempty"`
-	Defaults         SettingsInput `json:"defaults"`
+	ScanDir           string         `json:"scanDir"`
+	RetentionDays     int            `json:"retentionDays"`
+	CalibrateMinutes  int            `json:"calibrateMinutes"`
+	Servers           []string       `json:"servers"`
+	IntervalChoices   []int          `json:"intervalChoices"`
+	RetentionChoices  []int          `json:"retentionChoices"`
+	ConfigError       string         `json:"configError,omitempty"`
+	NotifyEnabled     bool           `json:"notifyEnabled"`
+	NotifyIntervalSec int            `json:"notifyIntervalSec"`
+	NotifyOneBotURL   string         `json:"notifyOneBotUrl"`
+	NotifyTokenSet    bool           `json:"notifyTokenSet"`
+	NotifyTokenErr    string         `json:"notifyTokenError,omitempty"`
+	NotifyTargets     []NotifyTarget `json:"notifyTargets"`
+	NotifyLast        *NotifyResult  `json:"notifyLast,omitempty"`
+	Defaults          SettingsInput  `json:"defaults"`
 }
 
 type SettingsInput struct {
-	ScanDir          string   `json:"scanDir"`
-	RetentionDays    int      `json:"retentionDays"`
-	CalibrateMinutes int      `json:"calibrateMinutes"`
-	Servers          []string `json:"servers"`
+	ScanDir           string         `json:"scanDir"`
+	RetentionDays     int            `json:"retentionDays"`
+	CalibrateMinutes  int            `json:"calibrateMinutes"`
+	Servers           []string       `json:"servers"`
+	NotifyEnabled     bool           `json:"notifyEnabled"`
+	NotifyIntervalSec int            `json:"notifyIntervalSec"`
+	NotifyOneBotURL   string         `json:"notifyOneBotUrl"`
+	NotifyToken       string         `json:"notifyToken"`
+	NotifyTokenClear  bool           `json:"notifyTokenClear"`
+	NotifyTargets     []NotifyTarget `json:"notifyTargets"`
 }
 
 // clockState 把采样结果与时钟状态整理成授时页的数据。
