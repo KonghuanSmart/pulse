@@ -8,6 +8,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
 	"github.com/lobehub/lobe-mygo/pkg/nav"
+	"github.com/lobehub/lobe-mygo/pkg/overlay"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"pulse/internal/luaexec"
@@ -173,43 +174,18 @@ func (a *App) detailOverview(c *ui.Context, tk *theme.Tokens) {
 	t := d.task
 	ui.Column(c).Gap(12).Children(func() {
 		a.qrDetailSection(c, tk)
-		bar := ui.Row(c).Gap(8).AlignItems(ui.Center).Justify(ui.SpaceBetween)
-		bar.Children(func() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				a.runButton(c, tk, t, "立即运行一次", "停止运行")
-				if t.HasSetup {
-					b := softButton(c, tk, locales.TaskReconfigure(), toneRun)
-					b.Disabled(t.Running)
-					if b.Clicked() && !t.Running {
-						a.setupTask(t.ID)
-					}
-				}
-				if b := softButton(c, tk, "查看运行日志", toneRun); b.Clicked() {
-					a.jumpToLogs(t.ID, "")
-				}
-			})
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Text(c, "启用调度").FontSize(13).TextColor(tk.TextSecondary).SingleLine()
-				on := d.edit.enabled
-				sw := choice.Switch(c, &on, choice.SwitchProps{Size: theme.Small})
-				if on != d.edit.enabled {
-					d.edit.enabled = on
-				}
-				sw.Label(toggleLabel(d.edit.enabled))
-			})
-		})
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "推送运行摘要").FontSize(13).TextColor(tk.TextSecondary).SingleLine()
-			on := d.edit.notifySummary
-			sw := choice.Switch(c, &on, choice.SwitchProps{Size: theme.Small})
-			if on != d.edit.notifySummary {
-				d.edit.notifySummary = on
+			a.runButton(c, tk, t, "立即运行一次", "停止运行")
+			if t.HasSetup {
+				b := softButton(c, tk, locales.TaskReconfigure(), toneRun)
+				b.Disabled(t.Running)
+				if b.Clicked() && !t.Running {
+					a.setupTask(t.ID)
+				}
 			}
-			label := "未开启"
-			if d.edit.notifySummary {
-				label = "已开启"
+			if b := softButton(c, tk, "查看运行日志", toneRun); b.Clicked() {
+				a.jumpToLogs(t.ID, "")
 			}
-			sw.Label(label)
 		})
 		if t.Unavailable != "" {
 			feedback.Alert(c, t.Unavailable, feedback.AlertProps{Type: feedback.Error})
@@ -374,33 +350,62 @@ func (a *App) detailFooter(c *ui.Context, tk *theme.Tokens) {
 	d := &a.detail
 	dirty := d.dirty()
 	schedErr := d.edit.schedule.validateErr(true)
-	foot := ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(8, 0, 0, 0)
+	errMsg := d.err
+	if errMsg == "" {
+		errMsg = schedErr
+	}
+
+	foot := ui.Column(c).Gap(8).Padding(12, 0, 0, 0).InsetShadow(0, 1, 0, 0, tk.BorderSecondary)
 	foot.Children(func() {
-		errMsg := d.err
-		if errMsg == "" {
-			errMsg = schedErr
-		}
-		hint := errMsg
-		if hint == "" && dirty {
-			hint = "有未保存的更改"
-		}
-		text := ui.Text(c, hint).FontSize(12).SingleLine().Grow(1)
 		if errMsg != "" {
-			text.TextColor(tk.Error)
-		} else {
-			text.TextColor(tk.TextDescription)
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(tk.Error)
+				ui.Text(c, errMsg).FontSize(12).TextColor(tk.Error)
+			})
 		}
-		if dirty {
-			if b := action.Button(c, "放弃更改", action.ButtonProps{Size: theme.Small}); b.Clicked() {
-				d.reset()
-			}
-		}
-		canSave := dirty && schedErr == ""
-		save := action.Button(c, "保存配置", action.ButtonProps{Variant: action.Primary, Size: theme.Small})
-		save.Disabled(!canSave)
-		if save.Clicked() && canSave {
-			a.saveDetail()
-		}
+		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+			// 左侧固定放任务级开关，避免右侧「放弃」按钮出现时推动开关位移。
+			ui.Row(c).Gap(12).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "启用调度").FontSize(13).TextColor(tk.TextSecondary).SingleLine()
+					on := d.edit.enabled
+					sw := choice.Switch(c, &on, choice.SwitchProps{Size: theme.Small})
+					sw.Label("启用调度")
+					if on != d.edit.enabled {
+						d.edit.enabled = on
+					}
+				})
+				ui.Box(c).Size(1, 14).Shrink(0).Background(tk.BorderSecondary)
+				ui.Row(c).AlignItems(ui.Center).FontSize(13).TextColor(tk.TextSecondary).Children(func() {
+					on := d.edit.notifySummary
+					cb := choice.Checkbox(c, &on, "推送运行摘要", choice.CheckboxProps{Size: 14})
+					overlay.Tooltip(c, cb, "汇总正式运行到 QQ 通知", overlay.TooltipProps{})
+					if on != d.edit.notifySummary {
+						d.edit.notifySummary = on
+					}
+				})
+			})
+			ui.Box(c).Grow(1)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if dirty && errMsg == "" {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(0, 4, 0, 0).Children(func() {
+						ui.Box(c).Size(6, 6).Radius(3).Shrink(0).Background(tk.Warning)
+						ui.Text(c, "未保存").FontSize(12).TextColor(tk.TextDescription).SingleLine()
+					})
+				}
+				if dirty {
+					if b := action.Button(c, "放弃", action.ButtonProps{Size: theme.Small}); b.Clicked() {
+						d.reset()
+					}
+				}
+				canSave := dirty && schedErr == ""
+				save := action.Button(c, "保存", action.ButtonProps{Variant: action.Primary, Size: theme.Small})
+				save.Disabled(!canSave)
+				if save.Clicked() && canSave {
+					a.saveDetail()
+				}
+			})
+		})
 	})
 }
 
